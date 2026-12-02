@@ -6,14 +6,17 @@
 #include <Adafruit_SSD1306.h>
 
 #include "Battery.h"
+#include "Boot.h"
 #include "CANConfig.h"
 #include "CanBus.h"
+#include "Config.h"
 #include "DeviceLog.h"
 #include "IMUDriver.h"
 #include "LQRControl.h"
 #include "MotorDrivers.h"
 #include "PinConfig.h"
 #include "RobotParams.h"
+#include "WifiManager.h"
 
 namespace {
 
@@ -39,9 +42,13 @@ const char *balanceName(BalanceState s) {
         case BalanceState::BatteryLow:     return "BATT LOW";
         case BalanceState::Waiting:        return "HOLD UPRIGHT";
         case BalanceState::Runaway:        return "RUNAWAY";
+        case BalanceState::Righting:       return "SELF-RIGHT";
+        case BalanceState::OnSide:         return "ON SIDE";
     }
     return "?";
 }
+
+void drawAddress();
 
 // Problem screen. Returns true if there was something to show.
 bool drawProblems() {
@@ -54,6 +61,7 @@ bool drawProblems() {
     };
 
     if (!canBusOk) add("CAN init failed");
+    if (!imuInitOk()) add("IMU not working");
     if (balanceState == BalanceState::ImuStalled) add("IMU stalled - 0 A");
     if (Battery::isLow()) add("Battery low %.2fV", Battery::voltage());
 
@@ -80,11 +88,54 @@ bool drawProblems() {
     display.setCursor(0, 0);
     display.print("! FAULT");
     display.setTextSize(1);
-    for (int i = 0; i < n; i++) {
+    // Four lines fit above the address line; with more, the last says so.
+    for (int i = 0; i < n && i < 4; i++) {
         display.setCursor(0, 18 + i * 8);
-        display.print(lines[i]);
+        if (i == 3 && n > 4) display.printf("+%d more", n - 3);
+        else display.print(lines[i]);
     }
+    drawAddress();
     return true;
+}
+
+// Bottom line: where to find the web page. The address on the joined
+// network if there is one, otherwise the robot's own access point.
+void drawAddress() {
+    const WifiManager::Status st = WifiManager::status();
+    display.setTextSize(1);
+    display.setCursor(0, 56);
+    if (st.connected && st.ip.length())  display.printf("IP %s", st.ip.c_str());
+    else if (st.apActive)                display.printf("AP %s", st.apIp.c_str());
+    else if (st.connecting)              display.print("Wi-Fi connecting...");
+    else                                 display.print("no network");
+}
+
+// Boot screen: step number and name, a detail line, a progress bar and the
+// web page's address (it comes up early, while the rest is still starting).
+void drawBoot() {
+    const Boot::View v = Boot::view();
+    display.setTextSize(2);
+    display.setCursor(0, 0);
+    display.print("SBR");
+    display.setTextSize(1);
+    display.setCursor(44, 0);
+    display.print("v" FIRMWARE_VERSION);
+    display.setCursor(44, 8);
+    display.printf("booting %.1fs", millis() / 1000.0f);
+
+    display.setCursor(0, 20);
+    if (v.index) display.printf("%u/%u %s", v.index, v.total, v.name);
+    else         display.print(v.name);
+    display.setCursor(0, 30);
+    display.print(v.detail);
+
+    // Progress: the steps already done, plus half of the running one.
+    const int w = 128;
+    display.drawRect(0, 42, w, 7, SSD1306_WHITE);
+    const int fill = v.total ? ((w - 4) * (2 * (v.index ? v.index - 1 : 0) + 1)) / (2 * v.total) : 0;
+    display.fillRect(2, 44, fill, 3, SSD1306_WHITE);
+
+    drawAddress();
 }
 
 void drawNormal() {
@@ -106,16 +157,18 @@ void drawNormal() {
     display.write(DEGREE);
 
     // Commanded currents.
-    display.setCursor(0, 40);
+    display.setCursor(0, 38);
     display.printf("I  L%+5.2f  R%+5.2f A", leftTargetCurrent, rightTargetCurrent);
 
     // Driver state per side (+ T if the driver reports a command timeout).
     const MotorDriverInfo l = getMotorDriverInfo(MOTOR_LEFT);
     const MotorDriverInfo r = getMotorDriverInfo(MOTOR_RIGHT);
-    display.setCursor(0, 52);
+    display.setCursor(0, 47);
     display.printf("L:%s%s R:%s%s",
                    motorLinkName(l.link), (l.flags & DRIVER_FLAG_COMMAND_TIMEOUT) ? "T" : "",
                    motorLinkName(r.link), (r.flags & DRIVER_FLAG_COMMAND_TIMEOUT) ? "T" : "");
+
+    drawAddress();
 }
 
 } // namespace
@@ -154,20 +207,10 @@ bool initDisplay() {
     displayOk = true;
     display.cp437(true); // so DEGREE maps to the degree sign
     display.setTextColor(SSD1306_WHITE);
-    displayBootMessage("Starting...");
-    return true;
-}
-
-void displayBootMessage(const char *line) {
-    if (!displayOk) return;
     display.clearDisplay();
-    display.setTextSize(2);
-    display.setCursor(0, 0);
-    display.print("SBR");
-    display.setTextSize(1);
-    display.setCursor(0, 24);
-    display.print(line);
+    drawBoot();
     display.display();
+    return true;
 }
 
 void Task_display(void *pvParams) {
@@ -176,7 +219,8 @@ void Task_display(void *pvParams) {
     TickType_t lastWake = xTaskGetTickCount();
     while (1) {
         display.clearDisplay();
-        if (!drawProblems()) drawNormal();
+        if (Boot::active()) drawBoot();
+        else if (!drawProblems()) drawNormal();
         display.display();
         xTaskDelayUntil(&lastWake, pdMS_TO_TICKS(REFRESH_MS));
     }

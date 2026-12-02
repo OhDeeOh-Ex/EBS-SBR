@@ -236,6 +236,23 @@
   #modal .box { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; max-width: 420px; }
   #modal p { margin: 0 0 14px; line-height: 1.45; }
   #modal .actions { justify-content: flex-end; }
+  /* Import dialog */
+  .modalwrap {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.6); display: none;
+    align-items: center; justify-content: center; padding: 20px; z-index: 10;
+  }
+  .modalwrap.show { display: flex; }
+  .modalwrap .box { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px;
+                    max-width: 680px; width: 100%; max-height: 88vh; overflow: auto; }
+  .modalwrap h2 { margin-top: 0; }
+  .modalwrap h3 { font-size: 0.95rem; margin: 14px 0 6px; }
+  .modalwrap .actions { justify-content: flex-end; margin-top: 12px; }
+  .modalwrap label.chk { display: block; margin: 8px 0; }
+  .imp-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+  .imp-table td { padding: 3px 6px; border-top: 1px solid var(--border); vertical-align: top; }
+  .imp-table td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .imp-table .key { color: var(--muted); font-size: 0.75rem; }
+  .imp-list { font-size: 0.82rem; line-height: 1.5; }
 
   /* Log + toast */
   #log {
@@ -313,9 +330,10 @@
           <div class="legend" id="legend"><span><span class="swatch shade-rec"></span> Recorded</span></div>
         </div>
         <div class="panel">
-          <h2>IMU (raw axes)</h2>
+          <h2>IMU (raw axes) <button id="gyroRezeroBtn" class="small" disabled>Re-zero gyro</button></h2>
           <div class="chart-wrap short"><canvas id="imuChart"></canvas></div>
           <div class="legend" id="imuLegend"><span><span class="swatch shade-rec"></span> Recorded</span></div>
+          <p class="muted" id="gyroInfo" style="margin:8px 0 0">Gyro offsets: -</p>
           <p class="muted" style="margin:8px 0 0;font-size:0.8rem">The span and Pause apply to all the charts. History covers
             the time this page has been open (up to 1 hour); over 1 min, each point is a 1 s average with its min-max range shaded.
             The battery voltage comes from the two motor drivers, which share the pack.</p>
@@ -348,11 +366,16 @@
           <button id="saveBtn" class="primary" disabled>Save to flash</button>
           <button id="loadBtn" disabled>Revert to saved</button>
           <button id="defaultsBtn" disabled>Factory defaults</button>
+          <button id="exportBtn" disabled>Export to file</button>
+          <button id="importBtn" disabled>Import from file...</button>
+          <input type="file" id="importFile" accept=".json,application/json" hidden>
         </div>
         <p class="muted">Changes apply immediately but are lost on restart until saved. Saving stalls the
           controller for a moment (flash writes pause both CPU cores), so the robot may twitch - best done while
           it's paused or lying down. Press <b>?</b> next to any setting for an explanation; double-click a label
-          to reset just that setting.</p>
+          to reset just that setting. <b>Export</b> saves every setting to a file (e.g. before trying something, or
+          to copy a tune to another robot); <b>Import</b> shows what a file would change and lets you pick, before
+          anything is applied.</p>
       </div>
     </div>
 
@@ -373,7 +396,8 @@
           <div class="tile"><div class="k">Wheel speed</div><div class="v" id="cWheel">-</div></div>
           <div class="tile wide"><div class="k">Driving from</div><div class="v" id="cSrc">-</div></div>
         </div>
-        <div style="margin-top:12px"><button id="pauseBtn2" class="big" disabled>Pause</button></div>
+        <div style="margin-top:12px"><button id="pauseBtn2" class="big" disabled>Pause</button>
+          <button id="selfRightBtn" class="big" style="margin-top:8px" disabled title="Lying on its hoop: rock itself up and start balancing (X on the Xbox controller)">Self-right</button></div>
       </div>
       <div>
         <div class="panel">
@@ -448,9 +472,41 @@
       <p class="muted">The drivers' current (torque) controller: how quickly the motor current follows what the
         balance controller asks for. It applies at once; press <b>Save &amp; reboot</b> on each driver to keep it
         (<b>Revert</b> goes back to the saved values). The defaults (P 3, I 300, filter 0.53 ms) are slow on these
-        5.6 &Omega; gimbal motors: about 30 ms to follow a step. Raising <b>I</b> is the main way to speed it up:
-        roughly (5.6 + P) / I seconds, so I = 1500 gives about 6 ms and 3000 about 3 ms. Too much P can make the motor
+        gimbal motors (2.8 &Omega; per phase): about 20 ms to follow a step. Raising <b>I</b> is the main way to speed it
+        up: roughly (2.8 + P) / I seconds, so I = 1500 gives about 4 ms and 3000 about 2 ms. Too much P can make the motor
         whine or buzz. Re-run the spin test after a change. Needs driver firmware 1.4.</p>
+    </div>
+    <div class="panel">
+      <h2>Anti-cogging (both drivers)</h2>
+      <table class="ref" id="cogInfo"></table>
+      <div class="actions">
+        <button id="cogOn">Turn on</button>
+        <button id="cogSlots">Slots only</button>
+        <button id="cogOff">Turn off</button>
+        <button id="cogCal">Measure</button>
+        <button id="cogRefine">Refine</button>
+        <button id="cogAbort">Stop</button>
+        <button id="cogClear">Clear</button>
+        <button id="cogRead">Read tables</button>
+        <a id="cogCsv" href="/cogging.csv" download hidden>Download CSV</a>
+      </div>
+      <p class="muted" id="cogNote"></p>
+      <div class="chart-wrap" id="cogChartWrap" hidden><canvas id="cogChart"></canvas></div>
+      <p class="muted" id="cogChartNote" hidden>Current each driver adds at each encoder angle (mA): <span style="color:#4fa3ff">left</span>,
+        <span style="color:#ff9f43">right</span>. The angle is the encoder's own, so the two wheels don't line up with each other.</p>
+      <p class="muted">The motors' magnets pull towards the stator teeth (264 steps per turn on these motors), so the wheels
+        have slightly preferred positions. Standing still, the balance controller feels them as bumps: a small sway, worse
+        on motors that cog more. Anti-cogging measures the bumps once on each driver and then cancels them by adding the
+        opposite current at every angle, at low wheel speeds (it fades out between 6 and 15 rad/s).
+        <b>Read tables</b> shows what each driver has stored (and offers it as a CSV).
+        <b>Measure</b>: lay the robot down with both wheels free; each driver turns its wheel slowly one turn each way
+        (about a minute, the controller sends no current meanwhile). <b>Agreement</b> above about 85% is good; if the
+        <b>largest position error</b> is over about 5 mrad, run <b>Refine</b> once (it measures again with the
+        correction applied and adds what's left). Then <b>Turn on</b> and press <b>Save &amp; reboot</b> on each driver to
+        keep the tables and the setting. <b>Slots only</b> leaves out the slowest bumps (1&ndash;3 per turn): on e4a7d0 full
+        compensation calmed the sway but let the robot wander slowly, probably because the 2-per-turn part changes with
+        the load on the bearings. On/off/slots applies at once, also while balancing, so you can compare. Re-measure after
+        changing a motor or its magnet. Needs driver firmware 1.7.</p>
     </div>
     <div class="panel">
       <h2>Wheel spin test (for tuning)</h2>
@@ -463,6 +519,17 @@
         model needs). Lay the robot down so both wheels turn freely, then run it: both wheels get the current forwards,
         nothing, backwards, nothing, one step each, and it's recorded - download the CSV from Record on the Tune tab.
         Start small: 0.1 A for 200 ms spins a free wheel up to a few tens of rad/s.</p>
+    </div>
+    <div class="panel">
+      <h2>Self-righting push test</h2>
+      <div class="actions">
+        <label>Push <input id="srPushMs" type="number" class="inline" value="150" min="50" max="500" step="10" style="width:5em"> ms</label>
+        <button id="srPushBtn" disabled>Push once</button>
+      </div>
+      <p class="muted">Checks the rocking direction before the robot first rights itself. Lay it on its hoop, then push:
+        both wheels get the rocking current (Tune tab: Self-righting) for this long, in the direction that should rock
+        it <b>towards upright</b>, and it's recorded. If it rocks further over instead, set <b>Flip rocking
+        direction</b> to 1. Pausing stops it.</p>
     </div>
     <div class="panel">
       <h2>About</h2>
@@ -563,8 +630,9 @@
             <tr><td>Left</td><td id="iDrvL">-</td></tr>
             <tr><td>Right</td><td id="iDrvR">-</td></tr>
           </table>
-          <p class="muted">The controller starts FOC on each driver in turn (the wheel twitches during its alignment,
-            unless the driver has a stored alignment), and restarts a driver that resets. After 3 failed starts it
+          <p class="muted">The controller starts FOC on the drivers once the gyro is calibrated: together if both have a
+            stored alignment, otherwise one at a time (the wheel turns during its alignment, and booting takes longer),
+            and restarts a driver that resets. After 3 failed starts it
             gives up; <b>Retry motor start</b> (Tune tab) lets it try again.</p>
         </div>
       </div>
@@ -572,16 +640,20 @@
         <div class="panel">
           <h2>Starting up</h2>
           <table class="ref">
-            <tr><td>Power on</td><td>Leave it lying still. WiFi comes up within a few seconds, then the motor drivers
-              start, then the gyro is zeroed (status LED: 3 slow purple flashes, then 3 quick ones when done).</td></tr>
+            <tr><td>Power on</td><td>Leave it lying still for the first second or two: the gyro is checked against the
+              saved offsets, or zeroed (status LED flashing purple), before the motor drivers start. The OLED shows each
+              boot step; WiFi comes up meanwhile, then the motors start and it's ready within a few seconds.</td></tr>
             <tr><td>Balancing</td><td>Stand it upright and hold it still for a moment: it starts once it's within the
               start angle of the set point and steady, then balances until it tips past the cut-out angle. Lay it down
               (or let it fall) and the motors switch off. If the wheels spin up (lifted, or after a crash) it stops
               and waits to be stood up again.</td></tr>
+            <tr><td>On its side</td><td>Leaning sideways past the side cut-out angle (Tune tab, Balance) it won't
+              balance or self-right: on its side the forward/back tilt reads about 0, like standing up. Stand it up or lay
+              it on its front or back.</td></tr>
             <tr><td>Pause</td><td>Holds the motors at 0 A until resumed (not saved: it's balancing again after a restart).</td></tr>
             <tr><td>Low battery</td><td>Below the battery cutoff (Tune tab, System) it stops balancing until the pack
               is charged or swapped.</td></tr>
-            <tr><td>OLED</td><td>Shows the state, tilt, set point, motor currents and driver states, or a fault
+            <tr><td>OLED</td><td>While booting: the step it's on, with a progress bar. Then shows the state, tilt, set point, motor currents and driver states, or a fault
               screen naming the problem.</td></tr>
           </table>
         </div>
@@ -603,6 +675,18 @@
   </section>
 
   <div id="toast"></div>
+  <div id="importModal" class="modalwrap" role="dialog" aria-modal="true" aria-labelledby="impTitle">
+    <div class="box wide">
+      <h2 id="impTitle">Import settings</h2>
+      <p id="impSource" class="muted"></p>
+      <p id="impWarn" class="warn-text" hidden></p>
+      <label id="impTrimRow" class="chk" hidden><input type="checkbox" id="impTrim"> <span id="impTrimText"></span></label>
+      <div id="impBody"></div>
+      <label class="chk"><input type="checkbox" id="impSave"> Save to flash afterwards (otherwise press <b>Save to
+        flash</b> later, or <b>Revert to saved</b> to undo)</label>
+      <div class="actions"><button id="impCancel">Cancel</button><button id="impOk" class="primary">Import</button></div>
+    </div>
+  </div>
   <div id="modal" role="dialog" aria-modal="true">
     <div class="box">
       <p id="modalText"></p>
@@ -733,6 +817,7 @@ let ws = null;
 let retryDelay = 500, retryTimer = null, lastMsg = 0;
 let telemetryMs = 50;
 let robotName = "";
+let gyroBusy = false;     // a gyro re-zero is running (from the "gyro" message)
 
 const isOpen = () => !!ws && ws.readyState === WebSocket.OPEN;
 
@@ -740,7 +825,8 @@ function setConnected(on, text) {
   $("dot").classList.toggle("connected", on);
   $("statusText").textContent = text;
   for (const id of ["saveBtn", "loadBtn", "defaultsBtn", "pauseBtn", "pauseBtn2", "wifiScanBtn", "wifiConnectBtn",
-                    "wifiAddBtn", "capBtn", "apOnly"]) $(id).disabled = !on;
+                    "wifiAddBtn", "capBtn", "apOnly", "selfRightBtn", "srPushBtn", "exportBtn", "importBtn"]) $(id).disabled = !on;
+  $("gyroRezeroBtn").disabled = !on || gyroBusy;
   $("joystickPad").classList.toggle("disabled", !on);
   if (on) { updateSaveButton(); if (wifi) renderWifi(wifi, true); }
 }
@@ -814,7 +900,12 @@ let schemaKey = "";
 let activeKey = null;     // control being edited: ignore remote updates for it
 let dirty = false;
 
+let schemaList = [];       // every parameter, hidden ones included (for export / import)
+let settingValues = {};    // latest values from the robot
+let fwVersion = "", buildDate = "";
+
 function buildSettings(list) {
+  schemaList = list;
   const key = list.map(p => p.key).join(",");
   if (key === schemaKey) return; // unchanged (reconnect)
   schemaKey = key;
@@ -993,6 +1084,176 @@ function applySettings(values) {
 }
 $("capSecs").onchange = () => send({ cmd: "recSecs", value: Number($("capSecs").value) });
 
+// ---------------------------------------------------------------------
+// Settings export / import (a JSON file, handled entirely in the page)
+// ---------------------------------------------------------------------
+const SETTINGS_FILE_TYPE = "ebs-sbr-settings";
+
+function downloadText(text, filename, type) {
+  const blob = new Blob([text], { type });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+$("exportBtn").onclick = () => {
+  if (!schemaList.length) { toast("No settings received from the robot yet", false); return; }
+  const settings = {};
+  for (const p of schemaList) if (Number.isFinite(settingValues[p.key])) settings[p.key] = settingValues[p.key];
+  const now = new Date();
+  const file = {
+    type: SETTINGS_FILE_TYPE, format: 1,
+    robot: robotName, firmware: fwVersion, build: buildDate,
+    exported: now.toISOString(),
+    unsaved: dirty,   // true: some values were changed but not saved to flash on the robot
+    settings,
+  };
+  const stamp = now.toISOString().slice(0, 16).replace(/[-:]/g, "").replace("T", "-");
+  downloadText(JSON.stringify(file, null, 2) + "\n", `${robotName || "robot"}-settings-${stamp}.json`, "application/json");
+  log(`Exported ${Object.keys(settings).length} settings` + (dirty ? " (including unsaved changes)" : ""));
+};
+
+$("importBtn").onclick = () => { $("importFile").value = ""; $("importFile").click(); };
+$("importFile").onchange = async () => {
+  const f = $("importFile").files[0];
+  if (!f) return;
+  let data;
+  try { data = JSON.parse(await f.text()); } catch (e) { toast("That file isn't valid JSON", false); return; }
+  if (!data || data.type !== SETTINGS_FILE_TYPE || typeof data.settings !== "object" || data.settings === null) {
+    toast("That isn't a settings file exported from this robot's web page", false);
+    return;
+  }
+  if (!schemaList.length) { toast("No settings received from the robot yet", false); return; }
+  showImport(data, f.name);
+};
+
+function fmtValue(p, v) {
+  return p ? Number(v).toFixed(decimals(p.step)) : String(v);
+}
+
+function showImport(data, filename) {
+  const byKey = Object.fromEntries(schemaList.map(p => [p.key, p]));
+  const changes = [], same = [], unknown = [], invalid = [], untouched = [];
+  for (const [key, raw] of Object.entries(data.settings)) {
+    const p = byKey[key];
+    if (!p) { unknown.push(key); continue; }
+    const v = Number(raw);
+    if (raw === null || raw === "" || !Number.isFinite(v)) { invalid.push(key); continue; }
+    const target = Math.min(p.max, Math.max(p.min, v));
+    const cur = settingValues[key];
+    if (Number.isFinite(cur) && Math.abs(target - cur) <= p.step / 2) { same.push(p); continue; }
+    changes.push({ p, from: cur, to: target, clamped: target !== v, raw: v });
+  }
+  for (const p of schemaList) if (!(p.key in data.settings)) untouched.push(p);
+
+  // Where the file came from, and whether the firmware matches.
+  const when = data.exported ? new Date(data.exported).toLocaleString() : "an unknown date";
+  $("impSource").textContent = `${filename}: exported from ${data.robot || "a robot"} on ${when}` +
+    (data.firmware ? `, firmware ${data.firmware}` : "") + (data.build ? ` (built ${data.build})` : "") + "." +
+    (data.unsaved ? " Some of its values hadn't been saved to flash on that robot." : "");
+  const warn = $("impWarn");
+  const fwDiffers = !data.firmware || !fwVersion || data.firmware !== fwVersion;
+  if (fwDiffers) {
+    warn.textContent = `This file is from ${data.firmware ? "firmware " + data.firmware : "firmware without a version number"}` +
+      ` but this robot runs ${fwVersion ? "firmware " + fwVersion : "firmware without a version number"}. ` +
+      "Settings may have been added, removed, or changed meaning since. Only settings with the same names can be " +
+      "imported; check the list below before going ahead.";
+  }
+  warn.hidden = !fwDiffers;
+
+  // The learned set point trim belongs to one robot's IMU mounting: off by default.
+  const trim = changes.find(c => c.p.key === "spTrim");
+  $("impTrimRow").hidden = !trim;
+  $("impTrim").checked = false;
+  if (trim) $("impTrimText").textContent =
+    `Also use the file's learned set point trim (${fmtValue(trim.p, trim.to)}° instead of ${fmtValue(trim.p, trim.from)}°). ` +
+    "Normally left off: the trim is learned for one robot's IMU mounting and weight distribution.";
+
+  const body = $("impBody");
+  body.textContent = "";
+  const h = (text) => { const e = document.createElement("h3"); e.textContent = text; body.appendChild(e); return e; };
+  const para = (text, cls = "imp-list") => { const e = document.createElement("p"); e.className = cls; e.textContent = text; body.appendChild(e); return e; };
+  const name = (p) => `${p.label} (${p.key})`;
+  const boxes = [];
+
+  h(changes.length ? `Will change (${changes.length})` : "Nothing to change: every matching setting already has the file's value");
+  if (changes.length) {
+    const t = document.createElement("table");
+    t.className = "imp-table";
+    for (const c of changes) {
+      const tr = t.insertRow();
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      // Off by default: the trim (see above) and the settings not shown on the
+      // Tune tab, some of which belong to this robot's hardware (node IDs).
+      cb.checked = c.p.key !== "spTrim" && !c.p.hidden;
+      cb.dataset.key = c.p.key;
+      cb.dataset.value = c.to;
+      boxes.push(cb);
+      tr.insertCell().appendChild(cb);
+      const td = tr.insertCell();
+      td.textContent = c.p.label;
+      const k = document.createElement("div");
+      k.className = "key";
+      k.textContent = c.p.key + (c.p.hidden ? " - not one of the Tune tab settings (e.g. the drivers' node IDs or the gyro offsets, which belong to one robot), so off by default" : "") +
+        (c.clamped ? ` - the file's ${c.raw} is outside ${c.p.min} to ${c.p.max}, so limited` : "");
+      td.appendChild(k);
+      tr.insertCell().className = "num";
+      tr.cells[2].textContent = Number.isFinite(c.from) ? fmtValue(c.p, c.from) : "-";
+      tr.insertCell().textContent = "→";
+      tr.insertCell().className = "num";
+      tr.cells[4].textContent = fmtValue(c.p, c.to);
+      cb.onchange = () => { if (c.p.key === "spTrim") $("impTrim").checked = cb.checked; updateOk(); };
+    }
+    body.appendChild(t);
+  }
+  $("impTrim").onchange = () => {
+    const cb = boxes.find(b => b.dataset.key === "spTrim");
+    if (cb) cb.checked = $("impTrim").checked;
+    updateOk();
+  };
+  if (same.length) {
+    h(`Already the same (${same.length})`);
+    para(same.map(name).join(", "));
+  }
+  if (unknown.length || invalid.length) {
+    h(`In the file but not on this robot - ignored (${unknown.length + invalid.length})`);
+    para(unknown.join(", ") + (invalid.length ? (unknown.length ? "; " : "") + "not a number: " + invalid.join(", ") : ""));
+  }
+  if (untouched.length) {
+    h(`On this robot but not in the file - left as they are (${untouched.length})`);
+    para(untouched.map(p => `${name(p)} = ${fmtValue(p, settingValues[p.key])}`).join(", "));
+  }
+
+  const ok = $("impOk");
+  function updateOk() {
+    const n = boxes.filter(b => b.checked).length;
+    ok.textContent = (fwDiffers ? "Import anyway" : "Import") + (n ? ` (${n})` : "");
+    ok.disabled = n === 0;
+  }
+  updateOk();
+  $("impSave").checked = false;
+
+  const m = $("importModal");
+  const close = () => { m.classList.remove("show"); ok.onclick = $("impCancel").onclick = null; };
+  $("impCancel").onclick = close;
+  ok.onclick = () => {
+    const chosen = boxes.filter(b => b.checked);
+    for (const b of chosen) send({ cmd: "set", key: b.dataset.key, value: Number(b.dataset.value) });
+    const save = $("impSave").checked;
+    if (save) send({ cmd: "save" });
+    log(`Imported ${chosen.length} setting(s) from ${filename}: ` + chosen.map(b => `${b.dataset.key}=${b.dataset.value}`).join(", ") +
+        (save ? "; saved to flash" : " (not saved yet)"));
+    toast(`Imported ${chosen.length} setting(s)` + (save ? " and saved" : " - not saved to flash yet"));
+    close();
+  };
+  m.classList.add("show");
+}
+
+
+
 function updateSaveButton() {
   const btn = $("saveBtn");
   btn.textContent = dirty ? "Save to flash *" : "Saved";
@@ -1020,6 +1281,17 @@ $("pauseBtn").onclick = togglePause;
 $("pauseBtn2").onclick = togglePause;
 $("retryBtn").onclick = () => { send({ cmd: "motorRetry" }); log("Retry motor start"); };
 
+// Gyro re-zero (IMU panel): measured for 1 s on the robot, then saved as the
+// reference the boot-time gyro check compares against.
+$("gyroRezeroBtn").onclick = async () => {
+  if (await ask("Lay the robot down (or prop it up) and keep it completely still for about a second. The gyro offsets " +
+                "are measured, used straight away and saved; each boot then only does a quick check against them.", "Re-zero")) {
+    send({ cmd: "gyroRezero" });
+    log("Re-zero gyro");
+  }
+};
+$("selfRightBtn").onclick = () => send({ cmd: "selfRight" });
+
 function setTile(id, text, cls = "") {
   const el = $(id);
   setText(el, text);
@@ -1030,15 +1302,18 @@ const STATE_TEXT = {
   "balancing": "balancing", "tipped": "lying down / fallen", "paused": "paused",
   "motors-off": "motors not ready", "imu-stall": "IMU stalled", "battery-low": "battery low",
   "waiting": "hold it upright and still to start", "runaway": "stopped: wheels ran away (lifted?)",
+  "righting": "self-righting", "on-side": "lying on its side (past the side cut-out angle)",
 };
 const STATE_CLASS = {
-  "balancing": "ok", "tipped": "", "paused": "warn", "motors-off": "warn", "imu-stall": "bad", "battery-low": "bad", "waiting": "warn", "runaway": "bad",
+  "balancing": "ok", "tipped": "", "paused": "warn", "motors-off": "warn", "imu-stall": "bad", "battery-low": "bad", "waiting": "warn", "runaway": "bad", "righting": "warn", "on-side": "",
 };
 const DRV_FLAGS = [[1, "cmd timeout"], [2, "stored align"], [4, "inverted"], [8, "DRV FAULT"]];
 
 function driverText(d, volts, detailed) {
   const parts = [d.link];
   if (volts > 0) parts.push(volts.toFixed(2) + " V");
+  if (detailed && Number.isFinite(d.iq))
+    parts.push(`measured q ${d.iq >= 0 ? "+" : ""}${d.iq.toFixed(2)} A, d ${d.id >= 0 ? "+" : ""}${(d.id ?? 0).toFixed(2)} A`);
   const flags = DRV_FLAGS.filter(([bit, name]) => (d.flags & bit) && (detailed || bit !== 2 && bit !== 4)).map(([, n]) => n);
   if (flags.length) parts.push(flags.join(", "));
   if (d.err) parts.push(`last error: ${d.err} (${d.errAge} s ago)`);
@@ -1104,6 +1379,13 @@ function showTelemetry(t) {
   const gaveUp = t.drv.some(d => d.link === "FAILED");
   if ($("retryBtn").hidden !== !gaveUp) $("retryBtn").hidden = !gaveUp;
 
+  {
+    const righting = t.state === "righting";
+    const btn = $("selfRightBtn");
+    setText(btn, righting ? "Stop self-righting" : "Self-right");
+    setClass(btn, righting ? "big danger" : "big");
+  }
+
   pausedNow = t.paused;
   for (const id of ["pauseBtn", "pauseBtn2"]) {
     const btn = $(id);
@@ -1126,7 +1408,7 @@ function showTelemetry(t) {
 // ---------------------------------------------------------------------
 const hist = (() => {
   const RAW_MS = 60000, BUCKET_MS = 1000, BUCKETS_MS = 3600000;
-  const keys = ["dev", "rate", "wheel", "lqr", "cl", "cr", "batt", "battL", "battR",
+  const keys = ["dev", "rate", "wheel", "lqr", "cl", "cr", "ml", "mr", "batt", "battL", "battR",
                 "yaw", "yref", "hdg", "herr", "perr", "vref", "ycur",
                 "pitch", "gx", "gy", "gz", "ax", "ay", "az"];
   let raw = [], buckets = [], cur = null, head = 0;
@@ -1387,6 +1669,8 @@ charts.make({
     { key: "wheel", label: "Wheel speed (rad/s)",      colour: "#c77dff", on: false },
     { key: "cl",    label: "Left current (A ×10)",     colour: "#f06292", on: false, scale: 10 },
     { key: "cr",    label: "Right current (A ×10)",    colour: "#4dd0e1", on: false, scale: 10 },
+    { key: "ml",    label: "Left measured (A ×10)",    colour: "#ad1457", on: false, scale: 10 },
+    { key: "mr",    label: "Right measured (A ×10)",   colour: "#00838f", on: false, scale: 10 },
     { key: "vref",  label: "Speed set point (rad/s)",  colour: "#e0c35a", on: false },
     { key: "perr",  label: "Position error (rad)",     colour: "#a1887f", on: false },
     { key: "yaw",   label: "Yaw rate (°/s ÷10)",       colour: "#ff6b6b", on: false, scale: 0.1 },
@@ -1405,7 +1689,7 @@ charts.make({
     { key: "ax",    label: "Accel X (g ×10)", colour: "#ffb3b3", on: false, scale: 10 },
     { key: "ay",    label: "Accel Y (g ×10)", colour: "#a5e8bd", on: false, scale: 10 },
     { key: "az",    label: "Accel Z (g ×10)", colour: "#a8d1ff", on: false, scale: 10 },
-    { key: "pitch", label: "Pitch (°)",       colour: "#e0c35a", on: false },
+    { key: "pitch", label: "Side lean (°)",       colour: "#e0c35a", on: false },
   ],
 });
 charts.make({
@@ -1800,6 +2084,7 @@ function renderDrivers(m) {
     const rows = [["CAN node", `${d.node} (commands 0x${(0x20 + d.node).toString(16).padStart(3, "0")}, ` +
                                `telemetry 0x${(0x100 + d.node).toString(16)})`], ["State", d.link]];
     if (d.known) rows.push(["Board", d.model || "not reported (firmware before 1.3)"]);
+    if (d.serial) rows.push(["Serial number", d.serial]);
     if (d.known) rows.push(["Firmware", `${d.fw} (CAN protocol ${d.proto}, ${d.kb} KB)` +
                                         (d.proto < 3 ? " - update to 1.2: it won't receive motor currents from this controller" : "")]);
     else if (d.old) rows.push(["Firmware", "1.0 or older: settings over CAN need 1.1 (update over USB)"]);
@@ -1886,7 +2171,122 @@ function renderDrivers(m) {
   $("drvLegacy").hidden = !heard.has(0);
   $("drvSwap").disabled = busy || m.balancing;
   renderCurrentLoop(m, busy);
+  renderCogging(m, busy);
 }
+
+// Anti-cogging panel.
+const COG_FAIL = { 1: "FOC stopped", 2: "a current command arrived", 3: "the wheel didn't follow (blocked?)",
+                   4: "stopped", 5: "angles missed", 6: "no table to refine" };
+function cogText(g) {
+  if (!g) return "-";
+  const parts = [];
+  if (g.st >= 1 && g.st <= 3) parts.push(`measuring: ${["", "settling", "forwards", "backwards"][g.st]} ${g.det}%`);
+  if (g.fl & 1) {
+    let t = `table ${g.amp} mA peak-to-peak, friction ${g.fric} mA`;
+    if (g.q !== undefined) t += `, agreement ${g.q}%`;
+    if (g.err !== undefined && g.st >= 4) t += `, largest position error ${g.err >= 25.5 ? "> 25" : g.err.toFixed(1)} mrad`;
+    if (g.noise !== undefined) t += `, noise left out ${g.noise.toFixed(1)} mA`;
+    if (g.fl & 32) t += " (refined)";
+    parts.push(t);
+  } else parts.push("no table");
+  if (g.fl & 8) parts.push("measured with the other sensor direction - not used, measure again");
+  if (g.st === 5) parts.push("last measurement failed: " + (COG_FAIL[g.det] || g.det));
+  parts.push((g.fl & 2) ? ((g.fl & 64) ? "SLOTS ONLY" : "ON") + ((g.fl & 16) ? " (applied)" : "") : "off");
+  if (g.fl & 4) parts.push("UNSAVED");
+  return parts.join("; ");
+}
+function renderCogging(m, busy) {
+  const [l, r] = m.d;
+  const ok = m.d.every((d) => d.known && d.proto >= 7 && d.link !== "OFFLINE");
+  const t = $("cogInfo");
+  t.innerHTML = "";
+  [["Left", l], ["Right", r]].forEach(([k, d]) => {
+    const tr = document.createElement("tr");
+    const td1 = document.createElement("td"), td2 = document.createElement("td");
+    td1.textContent = k;
+    td2.textContent = d.known && d.proto >= 7 ? cogText(d.cog) : "needs driver firmware 1.7";
+    tr.append(td1, td2);
+    t.appendChild(tr);
+  });
+  const tables = m.d.every((d) => d.cog && (d.cog.fl & 1) && !(d.cog.fl & 8));
+  const on = m.d.every((d) => d.cog && (d.cog.fl & 2));
+  const measure = ok && !busy && m.tipped;
+  $("cogCal").disabled = !measure;
+  $("cogRefine").disabled = !measure || !tables;
+  $("cogAbort").disabled = !m.cogCal;
+  $("cogClear").disabled = !ok || busy || m.balancing;
+  const slots = m.d.every((d) => d.cog && (d.cog.fl & 2) && (d.cog.fl & 64));
+  $("cogOn").disabled = !ok || busy || (on && !m.d.some((d) => d.cog && (d.cog.fl & 64)));
+  $("cogSlots").disabled = !ok || busy || slots;
+  $("cogOff").disabled = !ok || busy || !m.d.some((d) => d.cog && (d.cog.fl & 2));
+  $("cogRead").disabled = !ok || busy || m.balancing || !m.d.some((d) => d.cog && (d.cog.fl & 1));
+  $("cogCsv").hidden = !m.cogTab;
+  if (m.cogTab && m.cogTabV !== cogTabSeen) { cogTabSeen = m.cogTabV; loadCogTables(); }
+  setText($("cogNote"), !ok ? "Both drivers need firmware 1.7 or later (and to be online)."
+    : m.cogCal ? "Measuring - keep both wheels free. Stop cancels it."
+    : !m.tipped ? "Lay the robot down (past the cut-out angle) with both wheels free to measure."
+    : (on && !tables) ? "Turned on, but a driver has no table: measure first." : "");
+}
+$("cogCal").onclick = async () => {
+  if (!(await ask("Both wheels turn slowly, one turn each way, for about a minute. Make sure they're free to turn " +
+                  "(robot lying down, nothing touching the wheels).", "Measure"))) return;
+  send({ cmd: "driver", op: "cogCal" });
+};
+$("cogRefine").onclick = () => send({ cmd: "driver", op: "cogRefine" });
+$("cogRead").onclick = () => send({ cmd: "driver", op: "cogRead" });
+
+// Chart of the tables last read (fetched from /cogging.csv).
+let cogTabSeen = -1, cogRows = null;
+async function loadCogTables() {
+  try {
+    const r = await fetch("/cogging.csv", { cache: "no-store" });
+    if (!r.ok) return;
+    const lines = (await r.text()).trim().split("\n").slice(1);
+    cogRows = lines.map((l) => l.split(",").map((v) => (v === "" ? NaN : Number(v))));
+    $("cogChartWrap").hidden = false;
+    $("cogChartNote").hidden = false;
+    drawCogChart();
+  } catch (e) { /* page offline: leave the old chart */ }
+}
+function drawCogChart() {
+  const cv = $("cogChart");
+  if (!cogRows || cv.offsetParent === null) return;
+  const dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  cv.width = W * dpr; cv.height = H * dpr;
+  const g = cv.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  let max = 10;
+  for (const row of cogRows) for (const v of [row[2], row[3]]) if (Number.isFinite(v)) max = Math.max(max, Math.abs(v));
+  max = Math.ceil(max / 10) * 10;
+  const L = 40, R = 6, T = 6, B = 18, x = (deg) => L + (W - L - R) * deg / 360, y = (v) => T + (H - T - B) * (0.5 - v / (2 * max));
+  const css = getComputedStyle(document.documentElement);
+  g.strokeStyle = css.getPropertyValue("--muted") || "#888"; g.fillStyle = g.strokeStyle;
+  g.lineWidth = 0.5; g.font = "11px sans-serif"; g.globalAlpha = 0.6;
+  for (const v of [-max, 0, max]) { g.beginPath(); g.moveTo(L, y(v)); g.lineTo(W - R, y(v)); g.stroke(); g.fillText(String(v), 2, y(v) + 4); }
+  for (let d = 0; d <= 360; d += 90) g.fillText(d + "\u00b0", Math.min(x(d) - 8, W - 28), H - 4);
+  g.globalAlpha = 1; g.lineWidth = 1;
+  [[2, "#4fa3ff"], [3, "#ff9f43"]].forEach(([col, colour]) => {
+    g.strokeStyle = colour; g.beginPath();
+    let started = false;
+    for (const row of cogRows) {
+      if (!Number.isFinite(row[col])) continue;
+      const px = x(row[1]), py = y(row[col]);
+      if (started) g.lineTo(px, py); else { g.moveTo(px, py); started = true; }
+    }
+    g.stroke();
+  });
+}
+window.addEventListener("resize", () => requestAnimationFrame(drawCogChart));
+document.querySelector('.tab[data-tab="drivers"]').addEventListener("click", () => requestAnimationFrame(drawCogChart));
+$("cogAbort").onclick = () => send({ cmd: "driver", op: "cogAbort" });
+$("cogClear").onclick = async () => {
+  if (!(await ask("Forget both drivers' anti-cogging tables? (Revert or not saving brings them back.)", "Clear", true))) return;
+  send({ cmd: "driver", op: "cogClear" });
+};
+$("cogOn").onclick = () => send({ cmd: "driver", op: "cogOn" });
+$("cogSlots").onclick = () => send({ cmd: "driver", op: "cogSlots" });
+$("cogOff").onclick = () => send({ cmd: "driver", op: "cogOff" });
 
 // Current loop panel: shows the left driver's values until edited.
 let curEdited = false;
@@ -1929,6 +2329,7 @@ document.querySelectorAll("[data-drv]").forEach((b) => {
   b.onclick = () => send({ cmd: "driver", side: +b.dataset.drv, op: b.dataset.op });
 });
 $("spinBtn").onclick = () => send({ cmd: "spinTest", amps: Number($("spinAmps").value), ms: Number($("spinMs").value) });
+$("srPushBtn").onclick = () => send({ cmd: "selfRightPush", ms: Number($("srPushMs").value) });
 $("gpPairBtn").onclick = () => send({ cmd: "gpPair" });
 $("gpForgetBtn").onclick = async () => {
   if (await ask("Forget the paired controller? You'll need to pair it again to use it.", "Forget", true)) send({ cmd: "gpForget" });
@@ -1944,7 +2345,10 @@ const handlers = {
     setText($("iPass"), m.apPassword);
     setText($("iHost"), `http://${m.hostname}.local/`);
     setText($("iSuffix"), m.suffix);
-    $("buildInfo").textContent = `Built ${m.build}.` + (m.psram ? "" : " No PSRAM found: recordings are limited to a few seconds.");
+    fwVersion = m.fw || "";
+    buildDate = m.build || "";
+    $("buildInfo").textContent = (m.fw ? `Version ${m.fw}, built ${m.build}.` : `Built ${m.build}.`) +
+      (m.psram ? "" : " No PSRAM found: recordings are limited to a few seconds.");
   },
   log(m) { deviceLog(m.boot, m.lines); },
   wifi: (m) => renderWifi(m),
@@ -1961,6 +2365,7 @@ const handlers = {
   },
   schema(m) { buildSettings(m.params); },
   settings(m) {
+    settingValues = { ...settingValues, ...m.values };
     applySettings(m.values);
     dirty = m.dirty;
     updateSaveButton();
@@ -1969,6 +2374,16 @@ const handlers = {
   notice(m) {
     toast(m.text, m.ok);
     log(m.text);
+  },
+  gyro(m) {
+    gyroBusy = m.busy;
+    const fmt = (a) => a.map((v, i) => "XYZ"[i] + " " + (v >= 0 ? "+" : "") + v.toFixed(3)).join(", ");
+    setText($("gyroInfo"), `Gyro offsets in use: ${fmt(m.off)} \u00b0/s (${m.source}` +
+      (m.noise ? `, noise ${m.noise.toFixed(2)} \u00b0/s` : "") + "). " +
+      (m.saved ? `Saved: ${fmt(m.saved)} \u00b0/s.` : "None saved: the next boot zeroes the gyro and saves it."));
+    const b = $("gyroRezeroBtn");
+    b.textContent = m.busy ? "Re-zeroing..." : "Re-zero gyro";
+    b.disabled = m.busy || !isOpen();
   },
 };
 

@@ -12,6 +12,7 @@ The approach: describe the robot (mass, CoM, inertia from CAD), measure the moto
 | `design_gains.py` | Designs K0, K1, K3, K4 and maxPosErr, and compares them with the gains you're running now |
 | `check_log.py` | Summarises a balancing capture: jitter at rest, recovery from pushes, why it fell |
 | `fit_nudge.py` | Cross-checks the body inertia and CoM height (and Kt) against balancing captures |
+| `self_right.py` | Simulates self-righting (rocking up on the hoop, then the handover to balancing) for given settings; `hoop_outline.csv` is the hoop it rolls on |
 | `sbr_model.py` | The model all of the above share. `python sbr_model.py robot.json` prints the robot as the model sees it |
 
 ## Setup
@@ -40,8 +41,13 @@ Edit `robot.json`. Each section has a `_note` explaining it.
   - `inertia_axle_gmm2`: *Moment of Inertia at Origin* about the axle axis (ixx for EBS-SBR, whose axle is along x).
 
   The tools work out the body's own CoM height and inertia from these, and scale the CAD to the weighed mass. If your origin isn't on the axle, fill in **`body`** instead (body CoM height above the axle, body inertia about its own CoM) and the `cad` block is ignored.
-- **`motor`**: the phase resistance from the motor's datasheet (GM3506: 5.6 Ω). `kt_nm_per_a` and `friction_nm` come from step 2.
-- **`current_loop`**: the drivers' current loop P and I, as set on the Drivers tab (BLDC-Driver firmware 1.4+), and the drivers' voltage limit (`MOTOR_VOLTAGE_LIMIT`, 10 V).
+- **`motor`**: the resistance **per phase**. Datasheets often give it line-to-line, which is twice as much: the GM3506's 5.6 Ω means 2.8 Ω here. `kt_nm_per_a` and `friction_nm` come from step 2.
+- **`current_loop`**: the drivers' current loop P and I, as set on the Drivers tab (BLDC-Driver firmware 1.4+), and how much voltage the drivers can put on the motor. That depends on the driver firmware and the battery:
+  - **Firmware 1.5+:** `"modulation": "svpwm"`, `"voltage_limit_v": 12`, `"max_duty": 0.92`. The motor gets up to 0.92 × supply / √3.
+  - **Firmware 1.4 and older:** `"modulation": "sine"`, `"voltage_limit_v": 10`. The motor gets only 5 V.
+  - **`supply_v`:** the battery voltage to model. For a 3S Li-ion pack that's 12.6 V full, about 11.1 V for most of a charge and 9.6 V at the cutoff.
+
+  `python sbr_model.py robot.json` prints the resulting motor voltage and up to what wheel speed full current is available.
 - **`control`**:
   - `rate_hz`: the `imuRate` setting;
   - `max_current_a`: the `maxCurrent` setting;
@@ -72,7 +78,9 @@ python fit_spin.py robot.json BalanceBot-xxxx-capture-179.csv
 python fit_spin.py robot.json old-test.csv --cl-i 300     # recorded with a different current loop I
 ```
 
-It fits each wheel's speed with the motor + current-loop model, and prints `kt_nm_per_a`, `friction_nm` and `wheel_speed_filter_s` for robot.json.
+It fits each wheel's speed with the motor + current-loop model, and prints `kt_nm_per_a`, `friction_nm` and `wheel_speed_filter_s` for robot.json. The model includes the motors' voltage limit, worked out from `current_loop` in robot.json and the battery voltage in the capture's header, so long steps that reach top speed fit too.
+
+**Driver firmware 1.6+.** The capture also has the currents the drivers measured (`iq_l`, `iq_r`, `id_l`, `id_r`), and the script fits Kt a second way, straight from them: wheel inertia × acceleration = Kt × measured current − friction. This needs no current-loop model. It also prints how the measured current compares with the command at low wheel speed (about 1.0 if the current loop does what it's told). For this a longer test works best, e.g. **0.5 A, 1000 ms**: hold or prop the robot so it can't rock on its hoop.
 
 - **Kt** is the torque per *commanded* amp, so it includes any current-sensing scale error. That's what the controller needs.
 - **Re-run the test after changing the current loop.** EBS-SBR measured 0.048 at I = 300 and 0.054 at I = 3000, even with the loop modelled.
@@ -137,11 +145,45 @@ It prints:
 
 While balancing, the controller hides most of gravity's effect, so the CoM height and inertia are usually only loosely determined. Treat this as a sanity check of the CAD, not a replacement. With four EBS-SBR captures, the fit wanted a CoM of 53 mm against the CAD's 63 mm and fitted 9% better. That's within the noise, so the CAD values stayed.
 
+### 6. Self-righting (`self_right.py`)
+
+```
+python self_right.py                          # both sides, the firmware's default settings
+python self_right.py --current 1.0 --wheel-cap 150
+python self_right.py --sweep                  # rocking current x wheel cap x Kt x tyre grip
+python self_right.py --side back --csv run.csv
+```
+
+Simulates the firmware's self-righting (the `Righting` state; settings on the Tune tab under Self-righting, and `docs/self-righting.md`):
+
+1. **Lying on the hoop:** the wheels are in the air. The script spins them as reaction wheels, with the reaction torque on the body in the direction it's swinging, so each swing goes higher.
+2. **Handover:** once the robot is inside the handover angle and moving towards upright, the balance controller takes over with the gains given (`--gains K0 K1 K3 K4`, default the current set). It drives the robot up the rest of the way.
+3. **Tyres:** they can slip (`--mu`), and the robot falls back onto the hoop if it doesn't make it.
+
+The motors and drivers are modelled as in the other tools.
+
+It also prints what the geometry implies:
+- the resting angle on the hoop;
+- the tilt at which the tyres touch;
+- how much higher the CoM is there.
+
+The hoop comes from `hoop_outline.csv`: the outer ring's outline in the wheel plane, origin on the axle. To remake it from a STEP of the ring, positioned like `Ring.step` (origin on the axle, −x up), run `python self_right.py --step Ring.step` (needs `pip install cadquery-ocp`).
+
+**Check against the robot.** The resting angle it prints should match the tilt the robot reads lying down. EBS-SBR: the model gives ±65.7°, measured +66.3° / −69.8°. That agreement also confirms the CAD CoM height: with a 33 mm CoM it would rest at 36° on the hoop's ends.
+
+**Not modelled:**
+- bounces of the hoop or tyres;
+- the hoop slipping;
+- the two hoops not lining up;
+- turning.
+
+The push direction is the one thing the model can't check. If it's wrong, the rocking dies out and the attempt times out; in the model it never gets close. Use the push test on the Drivers tab first.
+
 ## The model, briefly
 
 - **The robot:** a body (everything that doesn't spin with the wheels) pivoting on the axle, plus two wheels rolling without slipping. Only pitch and forward motion are modelled; turning (K2, K5) isn't.
 - **The motors:** torque = Kt × current, minus Coulomb friction.
-- **The drivers:** SimpleFOC current control. A PI loop on a motor of resistance R, with back-EMF Ke = Kt / 1.5 and the voltage limit. This is why the current lags the command, and why full current isn't available at high wheel speed.
+- **The drivers:** SimpleFOC current control. A PI loop on a motor of resistance R (per phase), with back-EMF Ke = Kt / 1.5 and the q-axis voltage limit (see `current_loop` above). This is why the current lags the command, and why full current isn't available at high wheel speed.
 - **The controller:** the firmware's law (`firmware/src/LQRControl.cpp`): current = −(K0·pos_err + K1·(tilt − set point) + K3·wheel speed + K4·tilt rate), in total for both wheels, clamped to maxCurrent per wheel. With `balPriority`, the K0/K3 part is limited to 1.5 × the total current limit, so after a hard push (wheels spinning fast) the K1/K4 part wins. It sees the wheel speed through the reported-speed lag and acts one control step late.
 - **Gains:** in the firmware's units (A/rad, A/(rad/s), total current).
 - **Signs:** a positive tilt leans the robot the way a positive wheel speed rolls it.

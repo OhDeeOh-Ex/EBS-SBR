@@ -52,6 +52,13 @@ void publish(const ControlSample &s) {
 constexpr float ENGAGE_MAX_RATE = 30.0f * DEG_TO_RAD; // rad/s
 constexpr float ENGAGE_MAX_WHEEL = 3.0f;              // rad/s
 constexpr uint32_t ENGAGE_HOLD_MS = 300;
+// ...and the accelerometer on its own must agree: the tilt it reads within
+// ENGAGE_ACCEL_AGREE_DEG of the filtered tilt, with about 1 g in total (not
+// being moved). Held still, the two agree to about a degree. This catches a
+// filtered tilt that is wrong for any reason (still settling just after
+// boot, a gyro offset error) before it can start balancing while lying down.
+constexpr float ENGAGE_ACCEL_AGREE_DEG = 6.0f;
+constexpr float ENGAGE_ACCEL_G_TOL = 0.15f;  // |accel| within 1 +- this
 // Runaway: wheels faster than runawaySpeed (and 1.5x top speed) for this long
 // while balancing -> stop. Catches being lifted while running, or a crash
 // that leaves the wheels spinning free.
@@ -68,6 +75,9 @@ constexpr float HOLD_LIMIT_FACTOR = 1.5f;
 // Lifted wheel (liftDetect): a wheel stays "lifted" until the wheels agree
 // (mismatch under half the threshold) for this long.
 constexpr uint32_t LIFT_CLEAR_MS = 100;
+// maxSpeedLead compares the speed set point with the wheel speed filtered
+// over this time constant, so single bumps don't move the set point around.
+constexpr float SPEED_LEAD_FILTER_S = 0.05f;
 
 // Wheel spin test (tuning, see requestSpinTest()). Set by the web task, run by
 // Task_LQR.
@@ -77,6 +87,33 @@ volatile uint32_t spinTestPhaseMs = 0;
 constexpr float TRIM_TAU_S = 20.0f;
 constexpr float TRIM_LIMIT_RAD = 5.0f * DEG_TO_RAD;
 
+// Self-righting (see requestSelfRight and the self-righting block in
+// Task_LQR). Requests come from other tasks; Task_LQR acts on them.
+volatile bool srStartRequested = false;
+volatile bool srStopRequested = false;
+volatile uint32_t srPushRequestMs = 0;   // push test length, 0 = none
+volatile uint8_t srRecordSeconds = 0;    // recording wanted (serviceSelfRight starts it)
+// The push direction follows the swing: it only changes once the tilt rate
+// has passed this the other way, so gyro noise at the turning points doesn't
+// make it chatter.
+constexpr float SR_RATE_HYSTERESIS = 3.0f * DEG_TO_RAD;   // rad/s
+// Between attempts: 0 A for at least this long, until the rocking has died
+// down (tilt rate under SR_SETTLE_RATE), or SR_SETTLE_MAX_MS at most.
+constexpr uint32_t SR_SETTLE_MS = 1500;
+constexpr uint32_t SR_SETTLE_MAX_MS = 4000;
+constexpr float SR_SETTLE_RATE = 20.0f * DEG_TO_RAD;
+// After the handover, falling over again within this long counts as a
+// failed attempt (and it tries again).
+constexpr uint32_t SR_WATCH_MS = 2000;
+// Automatic start: lying still means tilting slower than this, wheels
+// slower than ENGAGE_MAX_WHEEL.
+constexpr float SR_STILL_RATE = 20.0f * DEG_TO_RAD;
+// After giving up (or being stopped) it doesn't start by itself again until
+// it has been moved: stood up, or the tilt changed by this much.
+constexpr float SR_MOVED_DEG = 20.0f;
+// Beyond this it isn't lying on its hoop any more: stop.
+constexpr float SR_MAX_TILT_DEG = 120.0f;
+
 // If no IMU sample arrives for this long, stop driving the motors (0 A)
 // rather than balancing on a stale tilt measurement. 10 ms = 5 missed
 // samples at the default 500 Hz.
@@ -84,6 +121,7 @@ constexpr uint32_t IMU_SAMPLE_TIMEOUT_MS = 10;
 } // namespace
 
 const char *requestSpinTest(float amps, uint32_t phaseMs) {
+  if (driverCalibrating()) return "Not during the anti-cogging calibration";
   if (balanceState != BalanceState::Tipped)
     return "Lay the robot down first (past the cut-out angle), with its wheels free to turn";
   if (!(amps > 0) || amps > 0.5f) return "Test current must be 0-0.5 A";
@@ -97,6 +135,40 @@ const char *requestSpinTest(float amps, uint32_t phaseMs) {
   DeviceLog::printf("[test] wheel spin test: %.2f A, %lu ms steps (+, 0, -, 0), recording %u s\n",
                     amps, (unsigned long)phaseMs, secs);
   return nullptr;
+}
+
+const char *requestSelfRight(bool *stopping) {
+  if (stopping) *stopping = false;
+  if (balanceState == BalanceState::Righting) {
+    srStopRequested = true;
+    if (stopping) *stopping = true;
+    return nullptr;
+  }
+  if (selfRightMode == 0) return "Self-righting is off (Tune tab: Self-righting)";
+  if (driverCalibrating()) return "Not during the anti-cogging calibration";
+  if (balanceState == BalanceState::OnSide) return "It's lying on its side: it can only right itself from its front or back (on its hoop)";
+  if (balanceState != BalanceState::Tipped) return "It can only right itself while lying down (past the cut-out angle)";
+  srStartRequested = true;
+  return nullptr;
+}
+
+const char *requestSelfRightPush(uint32_t ms) {
+  if (balanceState != BalanceState::Tipped) return "Lay the robot down on its hoop (front or back, not its side) first";
+  if (ms < 50 || ms > 500) return "Push length must be 50-500 ms";
+  srPushRequestMs = ms;
+  Capture::start(3, Capture::Trigger::Now);
+  DeviceLog::printf("[selfright] push test: %.2f A for %lu ms, recording 3 s\n", selfRightCurrent, (unsigned long)ms);
+  return nullptr;
+}
+
+void serviceSelfRight() {
+  const uint8_t secs = srRecordSeconds;
+  if (!secs) return;
+  srRecordSeconds = 0;
+  const Capture::State cs = Capture::state();
+  if (cs == Capture::State::Recording || cs == Capture::State::Armed) return; // one is running already
+  if (Capture::start(secs, Capture::Trigger::Now))
+    DeviceLog::printf("[selfright] recording %u s\n", secs);
 }
 
 void serviceSetPointTrim() {
@@ -133,6 +205,8 @@ const char *balanceStateName(BalanceState s) {
     case BalanceState::Balancing:      return "balancing";
     case BalanceState::Waiting:        return "waiting";
     case BalanceState::Runaway:        return "runaway";
+    case BalanceState::Righting:       return "righting";
+    case BalanceState::OnSide:         return "on-side";
   }
   return "?";
 }
@@ -160,6 +234,7 @@ void Task_LQR(void *pvParam) {
   // with the drive input (speed / turn-rate set points).
   float phi = 0;
   float phi_dot = 0;
+  float phiDotSlow = 0; // phi_dot low-passed (SPEED_LEAD_FILTER_S), for maxSpeedLead
   float phiRef = 0;
   float speedRef = 0;   // [rad/s] ramped towards the requested speed
   float psi = 0;
@@ -169,6 +244,7 @@ void Task_LQR(void *pvParam) {
   // Start/stop logic (see ENGAGE_* and RUNAWAY_MS).
   bool engaged = false;
   bool runaway = false;
+  bool wasOnSide = false; // for logging changes
   bool spinTesting = false;
   uint32_t spinStartMs = 0;
   uint32_t readySinceMs = 0, runawaySinceMs = 0, stallSinceMs = 0;
@@ -178,10 +254,23 @@ void Task_LQR(void *pvParam) {
   uint16_t stepsInWindow = 0;
   BalanceState previousState = BalanceState::MotorsNotReady;
 
+  // Self-righting (see the self-righting block below).
+  enum class SrPhase : uint8_t { Idle, Rocking, Settle, Watch, Push };
+  SrPhase srPhase = SrPhase::Idle;
+  uint32_t srPhaseStartMs = 0, srStillSinceMs = 0;
+  uint32_t srPushMs = 0;
+  uint8_t srTriesLeft = 0, srAttempt = 0;
+  float srDir = 0;              // wanted direction of the reaction torque on the body: +1 = towards +tilt
+  bool srAutoBlocked = false;   // don't start by itself until it has been moved
+  float srBlockedTiltDeg = 0;
+
   // Lifted wheel detection: 0 = none, 1 = left lifted, 2 = right lifted.
   uint8_t lifted = 0;
   uint32_t liftOkSinceMs = 0, liftStartMs = 0;
   float liftPeak = 0;
+
+  DeviceLog::printf("[lqr] started: tilt %+.1f deg, side %+.1f deg, accel %+.2f %+.2f %+.2f g\n",
+                    theta[2] * kRadToDeg, theta[1] * kRadToDeg, imuAccel[0], imuAccel[1], imuAccel[2]);
 
   while (1) {
       // Wait for the next IMU sample. pdTRUE: clear the count, so if samples
@@ -282,9 +371,23 @@ void Task_LQR(void *pvParam) {
       // The drive input is +1 = forward, but the drivers report a NEGATIVE
       // wheel speed when the robot rolls forward (phi, phi_dot, K0 and K3
       // all use the drivers' sign), hence the minus.
+      //
+      // The set point may not run more than maxSpeedLead ahead of the actual
+      // (filtered) wheel speed in the direction of travel. On rough ground
+      // the robot can't keep up with the ramp; without this the growing speed
+      // error made it lean further and further forward (8-10° on the bumpy
+      // test area) until one bigger bump tipped it over. The set point then
+      // waits for the wheels (still ramping at maxWheelAccel at most), so on
+      // smooth ground, where the wheels keep up, nothing changes.
       const float speedWanted = -axisY * maxWheelSpeed;
       const float maxStep = maxWheelAccel * dt;
-      speedRef += constrain(speedWanted - speedRef, -maxStep, maxStep);
+      phiDotSlow += (phi_dot - phiDotSlow) * fminf(1.0f, dt / SPEED_LEAD_FILTER_S);
+      float speedTarget = speedWanted;
+      if (maxSpeedLead > 0) {
+        if (speedWanted > 0 && speedRef >= 0)      speedTarget = fminf(speedWanted, phiDotSlow + maxSpeedLead);
+        else if (speedWanted < 0 && speedRef <= 0) speedTarget = fmaxf(speedWanted, phiDotSlow - maxSpeedLead);
+      }
+      speedRef += constrain(speedTarget - speedRef, -maxStep, maxStep);
       // Turning: the requested yaw rate, and the heading it integrates to.
       const float yawRateRef = axisX * maxTurnRate;
 
@@ -365,9 +468,13 @@ void Task_LQR(void *pvParam) {
       // ---- Start / stop ----------------------------------------------------
       const uint32_t stepMs = millis();
       const bool upright = ((theta[2]) < (deactivationAngle * DEG_TO_RAD)) && ((theta[2])  > (-deactivationAngle * DEG_TO_RAD));
+      // Lying on its side the forward/back tilt reads about 0 (the
+      // accelerometer's forward axis is level), the same as standing up, so
+      // the sideways lean (theta[1]) has its own cut-out.
+      const bool onSide = fabsf(theta[1]) > sideCutoutAngle * DEG_TO_RAD;
       // Don't drive one wheel on its own if the other driver is down.
       const bool batteryOk = !Battery::isLow();
-      const bool canRun = !paused && motorsOk && batteryOk && upright;
+      const bool canRun = !paused && motorsOk && batteryOk && upright && !onSide;
       if (!canRun) engaged = false;
 
       if (engaged) {
@@ -385,12 +492,22 @@ void Task_LQR(void *pvParam) {
       }
 
       if (!engaged && canRun) {
-        const bool ready = fabsf(theta[2] - setPoint) < engageAngle * DEG_TO_RAD
+        // Tilt from the accelerometer alone (same formula as the filter's).
+        const float ax = imuAccel[0], ay = imuAccel[1], az = imuAccel[2];
+        const float accelG = sqrtf(ax * ax + ay * ay + az * az);
+        const float accelTilt = atan2f(-ay, sqrtf(az * az + ax * ax));
+        const bool accelAgrees = fabsf(accelG - 1.0f) < ENGAGE_ACCEL_G_TOL
+                              && fabsf(accelTilt - theta[2]) < ENGAGE_ACCEL_AGREE_DEG * DEG_TO_RAD;
+        const bool ready = imuInitOk()
+                        && fabsf(theta[2] - setPoint) < engageAngle * DEG_TO_RAD
                         && fabsf(theta_dot[2]) < ENGAGE_MAX_RATE
-                        && fabsf(phi_dot) < ENGAGE_MAX_WHEEL;
+                        && fabsf(phi_dot) < ENGAGE_MAX_WHEEL
+                        && accelAgrees;
         if (!ready) readySinceMs = 0;
         else if (!readySinceMs) readySinceMs = stepMs | 1;
         else if (stepMs - readySinceMs >= ENGAGE_HOLD_MS) {
+          DeviceLog::printf("[lqr] balancing: tilt %+.1f deg (accel %+.1f, %.2f g), side %+.1f deg, %.0f s after boot\n",
+                            theta[2] * kRadToDeg, accelTilt * kRadToDeg, accelG, theta[1] * kRadToDeg, stepMs / 1000.0f);
           engaged = true;
           runaway = false;
           runawaySinceMs = 0;
@@ -409,9 +526,215 @@ void Task_LQR(void *pvParam) {
         balanceState = !motorsOk  ? BalanceState::MotorsNotReady
                      : paused     ? BalanceState::Paused
                      : !batteryOk ? BalanceState::BatteryLow
+                     : onSide     ? BalanceState::OnSide
                      : !upright   ? BalanceState::Tipped
                      : runaway    ? BalanceState::Runaway
                                   : BalanceState::Waiting;
+      }
+      if (onSide != wasOnSide) {
+        wasOnSide = onSide;
+        DeviceLog::printf(onSide ? "[lqr] on its side (%+.0f deg sideways) - won't balance\n"
+                                 : "[lqr] off its side (%+.0f deg sideways)\n", theta[1] * kRadToDeg);
+      }
+
+      // ---- Self-righting -------------------------------------------------
+      // Lying down, the robot rests on its hoop with the wheels in the air
+      // (CoM about 56 mm above the axle: it rests at about +-66-70 deg).
+      // Driving can't lift it, and one reaction push isn't enough, but it
+      // sits in a shallow dip: the wheels touch the ground at about 36 deg,
+      // only ~1.6 mm higher for the CoM. So it rocks itself on the hoop:
+      // the wheels are spun up as reaction wheels with the reaction torque
+      // on the body in the direction it's swinging (bang-bang), which adds
+      // energy every half swing. In the model (tools/tuning/self_right.py)
+      // it reaches the wheels in about 3 half swings, ~1.5 s. Once it's
+      // inside the handover angle, moving towards upright, the normal
+      // balance controller takes over (with its references reset) and
+      // drives it up the rest of the way.
+      //
+      // Signs: a positive current spins the wheels the way the robot leans
+      // at positive tilt (the balance terms drive under the lean), so its
+      // reaction tips the body towards NEGATIVE tilt. Hence the current is
+      // -srDir x the rocking current (flipped by srInvert).
+      {
+        const bool tippedNow = (balanceState == BalanceState::Tipped);
+        const bool srOk = motorsOk && batteryOk && !paused && !spinTesting && !driverCalibrating(); // (not during an anti-cogging calibration)
+        const float tiltDeg = theta[2] * kRadToDeg;
+        const float fromSpDeg = (theta[2] - setPoint) * kRadToDeg;
+        const float handoverDeg = fminf(selfRightHandover, deactivationAngle - 2.0f);
+        const float wAvg = (wl + wr) / 2;
+        const float iRock = constrain(selfRightCurrent, 0.0f, 2.0f);
+        const bool towardsUpright = (fromSpDeg > 0) ? (theta_dot[2] < 0) : (theta_dot[2] > 0);
+
+        auto stop = [&](SrPhase next) {
+          srPhase = next;
+          srPhaseStartMs = stepMs;
+          leftTargetCurrent = 0;
+          rightTargetCurrent = 0;
+        };
+        auto beginAttempt = [&]() {
+          srAttempt++;
+          srPhase = SrPhase::Rocking;
+          srPhaseStartMs = stepMs;
+          srDir = tiltDeg > 0 ? -1.0f : 1.0f; // first push towards upright
+          DeviceLog::printf("[selfright] attempt %u: lying at %+.1f deg, rocking at %.2f A\n",
+                            srAttempt, tiltDeg, iRock);
+        };
+        auto blockAuto = [&]() {
+          srAutoBlocked = true;
+          srBlockedTiltDeg = tiltDeg;
+        };
+        auto attemptFailed = [&](const char *why) {
+          engaged = false;
+          if (srTriesLeft > 1) {
+            srTriesLeft--;
+            DeviceLog::printf("[selfright] attempt %u failed (%s) - trying again\n", srAttempt, why);
+            stop(SrPhase::Settle);
+          } else {
+            DeviceLog::printf("[selfright] attempt %u failed (%s) - giving up\n", srAttempt, why);
+            blockAuto();
+            stop(SrPhase::Idle);
+          }
+        };
+        auto startSequence = [&](bool automatic) {
+          srTriesLeft = constrain(selfRightTries, (uint8_t)1, (uint8_t)10);
+          srAttempt = 0;
+          DeviceLog::printf("[selfright] %s\n", automatic ? "lying still - getting up by itself" : "requested");
+          if (selfRightRecord)
+            srRecordSeconds = (uint8_t)constrain((int)ceilf(selfRightTimeout) + 4, 1, (int)Capture::CAPTURE_MAX_SECONDS);
+          beginAttempt();
+        };
+
+        // Requests from the web page, the Xbox controller or a CAN module.
+        if (srStopRequested) {
+          srStopRequested = false;
+          srStartRequested = false;
+          if (srPhase == SrPhase::Rocking || srPhase == SrPhase::Settle || srPhase == SrPhase::Push) {
+            DeviceLog::println("[selfright] stopped");
+            blockAuto();
+            stop(SrPhase::Idle);
+          }
+        }
+        if (srStartRequested) {
+          srStartRequested = false;
+          if (srPhase == SrPhase::Idle && tippedNow && srOk && selfRightMode > 0) startSequence(false);
+        }
+        if (srPushRequestMs) {
+          srPushMs = srPushRequestMs;
+          srPushRequestMs = 0;
+          if (srPhase == SrPhase::Idle && tippedNow && srOk) {
+            srPhase = SrPhase::Push;
+            srPhaseStartMs = stepMs;
+            srDir = tiltDeg > 0 ? -1.0f : 1.0f;
+          }
+        }
+
+        // Automatic start: lying still for selfRightDelay.
+        if (srAutoBlocked && (balanceState == BalanceState::Waiting || balanceState == BalanceState::Balancing ||
+                              fabsf(tiltDeg - srBlockedTiltDeg) > SR_MOVED_DEG))
+          srAutoBlocked = false;
+        const bool lyingStill = tippedNow && srOk && fabsf(theta_dot[2]) < SR_STILL_RATE
+                             && fabsf(wl) < ENGAGE_MAX_WHEEL && fabsf(wr) < ENGAGE_MAX_WHEEL;
+        if (srPhase != SrPhase::Idle || !lyingStill || selfRightMode < 2 || srAutoBlocked) {
+          srStillSinceMs = 0;
+        } else if (!srStillSinceMs) {
+          srStillSinceMs = stepMs | 1;
+        } else if (stepMs - srStillSinceMs >= (uint32_t)(selfRightDelay * 1000)) {
+          srStillSinceMs = 0;
+          startSequence(true);
+        }
+
+        // Anything that stops the motors (pause, battery, drivers) stops it.
+        if (!srOk && (srPhase == SrPhase::Rocking || srPhase == SrPhase::Settle || srPhase == SrPhase::Push)) {
+          DeviceLog::println("[selfright] stopped (paused, battery low or motors not ready)");
+          blockAuto();
+          stop(SrPhase::Idle);
+        }
+
+        switch (srPhase) {
+          case SrPhase::Idle:
+            break;
+
+          case SrPhase::Rocking: {
+            if (onSide) {
+              // Rocking only works on the hoop; on its side it can't get up.
+              DeviceLog::printf("[selfright] rolled onto its side (%+.0f deg sideways) - stopped\n", theta[1] * kRadToDeg);
+              blockAuto();
+              stop(SrPhase::Idle);
+              break;
+            }
+            if (fabsf(tiltDeg) > SR_MAX_TILT_DEG) {
+              attemptFailed("rolled too far over");
+              break;
+            }
+            if (fabsf(fromSpDeg) < handoverDeg && towardsUpright) {
+              // Hand over: start balancing now. previousState isn't
+              // Balancing, so this step's LQR output was already worked out
+              // with the position / speed / heading references reset.
+              engaged = true;
+              runaway = false;
+              runawaySinceMs = 0;
+              readySinceMs = 0;
+              leftTargetCurrent = currentLeft;
+              rightTargetCurrent = currentRight;
+              balanceState = BalanceState::Balancing;
+              DeviceLog::printf("[selfright] handed over at %+.1f deg, %+.0f deg/s, wheels %+.0f rad/s after %.2f s\n",
+                                tiltDeg, theta_dot[2] * kRadToDeg, wAvg, (stepMs - srPhaseStartMs) / 1000.0f);
+              srPhase = SrPhase::Watch;
+              srPhaseStartMs = stepMs;
+              break;
+            }
+            if (stepMs - srPhaseStartMs > (uint32_t)(selfRightTimeout * 1000)) {
+              attemptFailed("timed out");
+              break;
+            }
+            // Push with the swing; keep the last direction near the turning points.
+            if (theta_dot[2] > SR_RATE_HYSTERESIS) srDir = 1.0f;
+            else if (theta_dot[2] < -SR_RATE_HYSTERESIS) srDir = -1.0f;
+            float i = (selfRightInvert ? srDir : -srDir) * iRock;
+            // No more push in the direction the wheels already spin fast.
+            if (fabsf(wAvg) >= selfRightWheelCap && (i > 0) == (wAvg > 0)) i = 0;
+            leftTargetCurrent = i;
+            rightTargetCurrent = i;
+            balanceState = BalanceState::Righting;
+            break;
+          }
+
+          case SrPhase::Settle: {
+            leftTargetCurrent = 0;
+            rightTargetCurrent = 0;
+            balanceState = BalanceState::Righting;
+            const uint32_t t = stepMs - srPhaseStartMs;
+            if (t >= SR_SETTLE_MAX_MS || (t >= SR_SETTLE_MS && fabsf(theta_dot[2]) < SR_SETTLE_RATE)) {
+              if (tippedNow || (!engaged && fabsf(fromSpDeg) >= handoverDeg)) beginAttempt();
+              else stop(SrPhase::Idle);
+            }
+            break;
+          }
+
+          case SrPhase::Watch:
+            if (paused || !motorsOk || !batteryOk) {
+              srPhase = SrPhase::Idle;
+            } else if (!engaged) {
+              attemptFailed("fell over again");
+            } else if (stepMs - srPhaseStartMs >= SR_WATCH_MS) {
+              DeviceLog::printf("[selfright] up after %u attempt(s)\n", srAttempt);
+              srPhase = SrPhase::Idle;
+            }
+            break;
+
+          case SrPhase::Push: {
+            if (onSide || stepMs - srPhaseStartMs >= srPushMs) {
+              DeviceLog::println("[selfright] push test done");
+              stop(SrPhase::Idle);
+              break;
+            }
+            const float i = (selfRightInvert ? srDir : -srDir) * iRock;
+            leftTargetCurrent = i;
+            rightTargetCurrent = i;
+            balanceState = BalanceState::Righting;
+            break;
+          }
+        }
       }
 
       // ---- Wheel spin test (tuning): +I, 0, -I, 0 on both wheels ---------
@@ -448,6 +771,14 @@ void Task_LQR(void *pvParam) {
                                  -TRIM_LIMIT_RAD, TRIM_LIMIT_RAD);
       }
 
+      // During the drivers' anti-cogging calibration they turn the wheels
+      // themselves, and any current command would abort it.
+      if (driverCalibrating()) {
+        leftTargetCurrent = 0;
+        rightTargetCurrent = 0;
+        spinTesting = false;
+      }
+
       // Send straight away (previously a separate 500 Hz task sent whatever
       // the latest values were, adding up to one extra period of delay).
       sendMotorCurrents(leftTargetCurrent, rightTargetCurrent);
@@ -470,6 +801,10 @@ void Task_LQR(void *pvParam) {
       sample.lqr = current_LQR;
       sample.curL = leftTargetCurrent;
       sample.curR = rightTargetCurrent;
+      sample.iqL = motorsOk ? leftMeasuredIq : NAN;
+      sample.iqR = motorsOk ? rightMeasuredIq : NAN;
+      sample.idL = motorsOk ? leftMeasuredId : NAN;
+      sample.idR = motorsOk ? rightMeasuredId : NAN;
       sample.joyX = axisX;
       sample.joyY = axisY;
       sample.state = st;

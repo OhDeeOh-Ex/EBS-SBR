@@ -8,6 +8,7 @@ float setPointTrim = 0;
 bool learnTrim = true;
 float deactivationAngle = 42;
 float engageAngle = 10;
+float sideCutoutAngle = 30;
 float runawaySpeed = 60;
 float maxWheelCurrent = 1.5;
 bool balancePriority = true;
@@ -23,8 +24,19 @@ bool paused = false;
 
 float maxWheelSpeed = 10;
 float maxWheelAccel = 20;
+float maxSpeedLead = 8;
 float maxTurnRate = 90 * DEG_TO_RAD;
 float turnFeedForward = 0.15;
 bool yawInvert = false;
 float maxPositionError = 10;
 float maxHeadingError = 30 * DEG_TO_RAD;
+
+uint8_t selfRightMode = 1;
+float selfRightCurrent = 1.5f;
+float selfRightWheelCap = 200;
+float selfRightHandover = 34;
+float selfRightTimeout = 6;
+uint8_t selfRightTries = 3;
+float selfRightDelay = 2;
+bool selfRightInvert = false;
+bool selfRightRecord = true;
