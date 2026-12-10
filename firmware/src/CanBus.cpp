@@ -1,4 +1,5 @@
 #include "CanBus.h"
+#include <string.h>
 
 #include <Arduino.h>
 #include <ACAN_ESP32FD.h>
@@ -38,8 +39,9 @@ bool initCanBus() {
     settings.mArbitrationSJW = CAN_ARBITRATION_SJW;
 
     // settings.mModuleMode = ACAN_ESP32FD_Settings::LOOP_BACK_NO_ACK;
-    settings.mFilters.addDualMaskFilter(CAN_RX_FILTER_ID, CAN_RX_FILTER_MASK,
-                                        CAN_RX_FILTER2_ID, CAN_RX_FILTER2_MASK, false);
+    //TEMPORARY, CAN RECEPTION TEST
+    //settings.mFilters.addDualMaskFilter(CAN_RX_FILTER_ID, CAN_RX_FILTER_MASK,
+                                        //CAN_RX_FILTER2_ID, CAN_RX_FILTER2_MASK, false);
 
     const uint32_t errorCode = can0.begin(settings);
     DeviceLog::printf("[can] begin: %s (0x%08lX), actual bit rate %lu bit/s, sample point %.1f %%\n",
@@ -243,7 +245,24 @@ void Task_readCAN(void *pvParams) {
         // Drain everything that's queued, then yield.
         while (can0.receive(rxMsg)) {
             // Only standard (11 bit) IDs are used by this protocol.
+            // Step 6C: temporary navigation CAN test receiver.
+            // This does NOT send commands to the motors.
+            if (rxMsg.ext &&
+                rxMsg.id == 0x18FF50C3 &&
+                !rxMsg.rtr &&
+                rxMsg.len == 8 &&
+                memcmp(rxMsg.data, "NAVTEST", 7) == 0) {
+
+                DeviceLog::printf(
+                    "[can] C3 NAVTEST received #%u\n",
+                    (unsigned int)rxMsg.data[7]
+                );
+
+                continue;
+            }
             if (rxMsg.ext) continue;
+
+            // Existing standard CAN protocol remains unchanged.
 
             if (rxMsg.id >= MODULE_DRIVE_ID_BASE && rxMsg.id < MODULE_DRIVE_ID_BASE + DriveInput::MAX_MODULES) {
                 handleModuleFrame(rxMsg.id - MODULE_DRIVE_ID_BASE, rxMsg);
