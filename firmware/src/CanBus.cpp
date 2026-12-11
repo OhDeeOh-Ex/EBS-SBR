@@ -39,9 +39,8 @@ bool initCanBus() {
     settings.mArbitrationSJW = CAN_ARBITRATION_SJW;
 
     // settings.mModuleMode = ACAN_ESP32FD_Settings::LOOP_BACK_NO_ACK;
-    //TEMPORARY, CAN RECEPTION TEST
-    //settings.mFilters.addDualMaskFilter(CAN_RX_FILTER_ID, CAN_RX_FILTER_MASK,
-                                        //CAN_RX_FILTER2_ID, CAN_RX_FILTER2_MASK, false);
+    settings.mFilters.addDualMaskFilter(CAN_RX_FILTER_ID, CAN_RX_FILTER_MASK,
+                                        CAN_RX_FILTER2_ID, CAN_RX_FILTER2_MASK, false);
 
     const uint32_t errorCode = can0.begin(settings);
     DeviceLog::printf("[can] begin: %s (0x%08lX), actual bit rate %lu bit/s, sample point %.1f %%\n",
@@ -194,6 +193,23 @@ static void handleModuleFrame(uint8_t id, const CANMessage &m) {
         speed = maxWheelSpeed > 0 ? (a / 100.0f) / maxWheelSpeed : 0;
         turn = maxTurnRate > 0 ? (b / 10.0f) * DEG_TO_RAD / maxTurnRate : 0;
     }
+    
+    // Log navigation preview
+    if (id == 15) {
+        static uint32_t lastNavLog = 0;
+
+        if (millis() - lastNavLog >= 500) {
+            lastNavLog = millis();
+
+            DeviceLog::printf(
+                "[nav] C3 received | Turn: %.2f | Speed: %.2f | Drive: %u\n",
+                turn,
+                speed,
+                (unsigned int)((flags & MODULE_FLAG_DRIVE) != 0)
+            );
+        }
+    }
+
     DriveInput::setModule(id, turn, speed, flags & MODULE_FLAG_DRIVE);
 
     // Self-right request: when the flag goes from clear to set.
@@ -245,21 +261,7 @@ void Task_readCAN(void *pvParams) {
         // Drain everything that's queued, then yield.
         while (can0.receive(rxMsg)) {
             // Only standard (11 bit) IDs are used by this protocol.
-            // Step 6C: temporary navigation CAN test receiver.
-            // This does NOT send commands to the motors.
-            if (rxMsg.ext &&
-                rxMsg.id == 0x18FF50C3 &&
-                !rxMsg.rtr &&
-                rxMsg.len == 8 &&
-                memcmp(rxMsg.data, "NAVTEST", 7) == 0) {
-
-                DeviceLog::printf(
-                    "[can] C3 NAVTEST received #%u\n",
-                    (unsigned int)rxMsg.data[7]
-                );
-
-                continue;
-            }
+            
             if (rxMsg.ext) continue;
 
             // Existing standard CAN protocol remains unchanged.
