@@ -23,6 +23,9 @@ bool canBusOk = false;
 
 namespace {
 ACAN_ESP32FD can0;
+
+uint32_t lastNavRxMs = 0;
+bool navLinkTimedOut = false;
 } // namespace
 
 bool initCanBus() {
@@ -181,44 +184,79 @@ static int16_t sat16(float v) {
 static int16_t be16s(const uint8_t *p) { return (int16_t)((p[0] << 8) | p[1]); }
 
 // Drive request from CAN module `id` (0x200 + id).
+
 static void handleModuleFrame(uint8_t id, const CANMessage &m) {
     if (m.len < 5) return;
+
     const float a = be16s(m.data), b = be16s(m.data + 2);
     const uint8_t flags = m.data[4];
+
+    const bool requestedDrive = (flags & MODULE_FLAG_DRIVE) != 0;
+
+    // TEMPORARY: Block C3 from controlling motors
+    const bool appliedDrive = (id == 15) ? false : requestedDrive;
+
     float speed, turn;
+
     if (flags & MODULE_FLAG_FRACTION) {
         speed = a / 32767.0f;
         turn = b / 32767.0f;
     } else {
         speed = maxWheelSpeed > 0 ? (a / 100.0f) / maxWheelSpeed : 0;
-        turn = maxTurnRate > 0 ? (b / 10.0f) * DEG_TO_RAD / maxTurnRate : 0;
+        turn = maxTurnRate > 0
+            ? (b / 10.0f) * DEG_TO_RAD / maxTurnRate : 0;
     }
-    
-    // Log navigation preview
+
+    // Test navigation takeover and manual override
+    // Check navigation safety using DriveInput
     if (id == 15) {
+        lastNavRxMs = millis();
+
+        if (navLinkTimedOut) {
+            navLinkTimedOut = false;
+            DeviceLog::printf("[nav] C3 RESUMED\n");
+        }
+
+        DriveInput::setNavigationRequest(requestedDrive);
+
+        const DriveInput::NavStatus nav =
+            DriveInput::navigationStatus();
+
         static uint32_t lastNavLog = 0;
 
         if (millis() - lastNavLog >= 500) {
             lastNavLog = millis();
 
             DeviceLog::printf(
-                "[nav] C3 received | Turn: %.2f | Speed: %.2f | Drive: %u\n",
-                turn,
-                speed,
-                (unsigned int)((flags & MODULE_FLAG_DRIVE) != 0)
+                "[nav] C3 | Requested: %u | Manual: %u | Armed: %u | WouldDrive: %u | Applied: %u\n",
+                (unsigned int)nav.requested,
+                (unsigned int)nav.manual,
+                (unsigned int)nav.armed,
+                (unsigned int)nav.wouldDrive,
+                (unsigned int)appliedDrive
             );
         }
     }
 
-    DriveInput::setModule(id, turn, speed, flags & MODULE_FLAG_DRIVE);
+    DriveInput::setModule(id, turn, speed, appliedDrive);
 
-    // Self-right request: when the flag goes from clear to set.
+    // Self-right request
     static uint8_t lastFlags[16] = {};
-    const bool rising = (flags & MODULE_FLAG_SELF_RIGHT) && !(lastFlags[id & 15] & MODULE_FLAG_SELF_RIGHT);
+    const bool rising =
+        (flags & MODULE_FLAG_SELF_RIGHT) &&
+        !(lastFlags[id & 15] & MODULE_FLAG_SELF_RIGHT);
+
     lastFlags[id & 15] = flags;
-    if (rising && DriveInput::modulesAllowed && balanceState != BalanceState::Righting) {
+
+    if (id != 15 && rising &&
+        DriveInput::modulesAllowed &&
+        balanceState != BalanceState::Righting) {
+
         const char *err = requestSelfRight();
-        DeviceLog::printf("[can] module %u: self-right %s\n", id, err ? err : "requested");
+        DeviceLog::printf(
+            "[can] module %u: self-right %s\n",
+            id, err ? err : "requested"
+        );
     }
 }
 
@@ -275,6 +313,19 @@ void Task_readCAN(void *pvParams) {
             if (rxMsg.len >= 2 && rxMsg.data[0] == CMD_DRIVER_STATUS) noteNodeHeard(node, rxMsg.data[1]);
             if (node == driverNode(MOTOR_LEFT))       handleDriverFrame(MOTOR_LEFT, rxMsg);
             else if (node == driverNode(MOTOR_RIGHT)) handleDriverFrame(MOTOR_RIGHT, rxMsg);
+        }
+                // TEMPORARY: Detect when C3 stops sending CAN messages
+        if (lastNavRxMs != 0 && !navLinkTimedOut &&
+            millis() - lastNavRxMs > DriveInput::MODULE_TIMEOUT_MS) {
+
+            navLinkTimedOut = true;
+            // Require reactivation after losing C3 communication
+            DriveInput::disarmNavigation();
+
+            DeviceLog::printf(
+                "[nav] C3 TIMEOUT | No messages for %lu ms\n",
+                (unsigned long)(millis() - lastNavRxMs)
+            );
         }
         if (canBusOk) sendRobotState(millis());
         // 1 tick: lets lower-priority tasks on this core run (vTaskDelay(0)

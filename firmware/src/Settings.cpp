@@ -223,7 +223,7 @@ const ParamDef kParams[] = {
      "Let modules on the CAN bus (e.g. a line follower or a Raspberry Pi) drive the robot. The web "
      "joystick and the Xbox controller always take over while their stick is off-centre; a module "
      "drives when neither is in use. See docs/can-modules.md for the CAN frames.",
-     [](float v) { DriveInput::modulesAllowed = v > 0.5f; }, 0},
+     [](float v) { DriveInput::setModulesAllowed(v > 0.5f); }, 0},
     {"revSteer", "Car-style steering in reverse (0/1)", "Driving", 1.0f, 0.0f, 1.0f, 1.0f, false,
      "1: when driving backwards with the joystick or the Xbox controller, left/right work like reversing a car: "
      "right swings the back of the robot to the right (it turns anticlockwise seen from above). 0: right always "

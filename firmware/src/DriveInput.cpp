@@ -21,6 +21,9 @@ struct Input {
 
 portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 Input web, gamepad, modules[MAX_MODULES];
+bool navRequested = false;
+bool navArmed = false;
+uint32_t navLastMs = 0;
 Demand used = { 0, 0, Source::None, 0 };
 Source loggedSource = Source::None;
 uint8_t loggedModule = 0;
@@ -39,6 +42,10 @@ void store(Input &in, float turn, float speed, bool active) {
     in.speed = clamp1(speed);
     in.updatedMs = now;
     if (active) in.activeMs = now;
+    // Manual input cancels navigation
+    if (active && (&in == &web || &in == &gamepad)) {
+        navArmed = false;
+    }
     portEXIT_CRITICAL(&lock);
 }
 
@@ -49,7 +56,28 @@ void store(Input &in, float turn, float speed, bool active) {
 bool fresh(const Input &in, uint32_t now, uint32_t timeout) {
     return in.updatedMs && (int32_t)(now - in.updatedMs) <= (int32_t)timeout;
 }
+// Check whether navigation messages are still recent
+bool navFresh(uint32_t now) {
+    return navLastMs &&
+        (int32_t)(now - navLastMs) <= (int32_t)MODULE_TIMEOUT_MS;
+}
 
+// Check current joystick activity
+bool manualActive(uint32_t now) {
+    return
+        (fresh(web, now, WEB_TIMEOUT_MS) &&
+         offCentre(web.turn, web.speed)) ||
+        (fresh(gamepad, now, GAMEPAD_TIMEOUT_MS) &&
+         offCentre(gamepad.turn, gamepad.speed));
+}
+
+// Disarm navigation when any safety condition fails
+void refreshNavigation(uint32_t now) {
+    if (!modulesAllowed || manualActive(now) ||
+        !navRequested || !navFresh(now)) {
+        navArmed = false;
+    }
+}
 } // namespace
 
 void setWeb(float turn, float speed) { store(web, turn, speed, offCentre(turn, speed)); }
@@ -57,12 +85,75 @@ void setGamepad(float turn, float speed) { store(gamepad, turn, speed, offCentre
 
 void setModule(uint8_t id, float turn, float speed, bool drive) {
     if (id >= MAX_MODULES) return;
+    // TEMPORARY: C3 cannot activate motor control
+    if (id == 15) drive = false;
     store(modules[id], turn, speed, drive);
     portENTER_CRITICAL(&lock);
     modules[id].drive = drive;
     portEXIT_CRITICAL(&lock);
 }
+// Store C3 navigation requests for safety testing
+void setNavigationRequest(bool requested) {
+    const uint32_t now = millis() | 1;
 
+    portENTER_CRITICAL(&lock);
+    navRequested = requested;
+    navLastMs = now;
+
+    if (!requested) navArmed = false;
+    portEXIT_CRITICAL(&lock);
+}
+
+// Disarm navigation after a timeout
+void disarmNavigation() {
+    portENTER_CRITICAL(&lock);
+    navArmed = false;
+    portEXIT_CRITICAL(&lock);
+}
+
+// Reactivate navigation only after modules are enabled again
+void setModulesAllowed(bool allowed) {
+    const uint32_t now = millis();
+
+    portENTER_CRITICAL(&lock);
+
+    const bool enableEdge = !modulesAllowed && allowed;
+    modulesAllowed = allowed;
+
+    if (!allowed) {
+        navArmed = false;
+    } else if (enableEdge) {
+        navArmed =
+            navRequested &&
+            navFresh(now) &&
+            !manualActive(now);
+    }
+
+    portEXIT_CRITICAL(&lock);
+}
+
+// Check whether navigation would be allowed to drive
+NavStatus navigationStatus() {
+    const uint32_t now = millis();
+
+    portENTER_CRITICAL(&lock);
+
+    refreshNavigation(now);
+
+    const bool manual = manualActive(now);
+    const bool requested = navRequested && navFresh(now);
+
+    NavStatus status = {
+        requested,
+        manual,
+        navArmed,
+        navArmed && requested && modulesAllowed && !manual
+    };
+
+    portEXIT_CRITICAL(&lock);
+
+    return status;
+}
 Demand current() {
     const uint32_t now = millis();
     Demand d = { 0, 0, Source::None, 0 };
@@ -70,12 +161,15 @@ Demand current() {
     portENTER_CRITICAL(&lock);
     const bool webOn = fresh(web, now, WEB_TIMEOUT_MS) && offCentre(web.turn, web.speed);
     const bool gpOn = fresh(gamepad, now, GAMEPAD_TIMEOUT_MS) && offCentre(gamepad.turn, gamepad.speed);
+    refreshNavigation(now);
     if (webOn && (!gpOn || web.activeMs >= gamepad.activeMs)) {
         d = { web.turn, web.speed, Source::Web, 0 };
     } else if (gpOn) {
         d = { gamepad.turn, gamepad.speed, Source::Gamepad, 0 };
     } else if (modulesAllowed) {
         for (uint8_t i = 0; i < MAX_MODULES; i++) {
+            // TEMPORARY: Keep C3 out of actual drive selection
+            if (i == 15) continue;
             const Input &m = modules[i];
             if (m.drive && fresh(m, now, MODULE_TIMEOUT_MS)) {
                 d = { m.turn, m.speed, Source::Module, i };

@@ -43,6 +43,18 @@ void setWeb(float turn, float speed);
 void setGamepad(float turn, float speed);
 // drive = false: the module is present but not asking to drive.
 void setModule(uint8_t id, float turn, float speed, bool drive);
+// Navigation safety status
+struct NavStatus {
+    bool requested;
+    bool manual;
+    bool armed;
+    bool wouldDrive;
+};
+
+void setNavigationRequest(bool requested);
+void disarmNavigation();
+void setModulesAllowed(bool allowed);
+NavStatus navigationStatus();
 
 // Allow CAN modules to drive (the `modules` setting).
 extern bool modulesAllowed;
