@@ -228,7 +228,9 @@ static void handleModuleFrame(uint8_t id, const CANMessage &m) {
             lastNavLog = millis();
 
             DeviceLog::printf(
-                "[nav] C3 | Requested: %u | Manual: %u | Armed: %u | WouldDrive: %u | Applied: %u\n",
+                "[nav] C3 | Flags: 0x%02X | RawReq: %u | Requested: %u | Manual: %u | Armed: %u | WouldDrive: %u | Applied: %u\n",
+                (unsigned int)flags,
+                (unsigned int)requestedDrive,
                 (unsigned int)nav.requested,
                 (unsigned int)nav.manual,
                 (unsigned int)nav.armed,
