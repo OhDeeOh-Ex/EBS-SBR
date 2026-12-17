@@ -85,9 +85,20 @@ void setGamepad(float turn, float speed) { store(gamepad, turn, speed, offCentre
 
 void setModule(uint8_t id, float turn, float speed, bool drive) {
     if (id >= MAX_MODULES) return;
-    // TEMPORARY: C3 cannot activate motor control
-    if (id == 15) drive = false;
+
+    if (id == 15) {
+        const NavStatus nav = navigationStatus();
+
+        // Only accept navigation when safety checks pass
+        drive = drive && nav.wouldDrive;
+
+        // Initial test: limited turning, no forward motion
+        turn = constrain(turn, -0.05f, 0.05f);
+        speed = 0.0f;
+    }
+
     store(modules[id], turn, speed, drive);
+
     portENTER_CRITICAL(&lock);
     modules[id].drive = drive;
     portEXIT_CRITICAL(&lock);
@@ -191,8 +202,11 @@ Demand current() {
         d = { gamepad.turn, gamepad.speed, Source::Gamepad, 0 };
     } else if (modulesAllowed) {
         for (uint8_t i = 0; i < MAX_MODULES; i++) {
-            // TEMPORARY: Keep C3 out of actual drive selection
-            if (i == 15) continue;
+            // Navigation must remain armed and connected
+            if (i == 15 &&
+                !(navArmed && navRequested && navFresh(now))) {
+                continue;
+            }
             const Input &m = modules[i];
             if (m.drive && fresh(m, now, MODULE_TIMEOUT_MS)) {
                 d = { m.turn, m.speed, Source::Module, i };

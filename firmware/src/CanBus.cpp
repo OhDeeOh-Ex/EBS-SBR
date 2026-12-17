@@ -193,8 +193,7 @@ static void handleModuleFrame(uint8_t id, const CANMessage &m) {
 
     const bool requestedDrive = (flags & MODULE_FLAG_DRIVE) != 0;
 
-    // TEMPORARY: Block C3 from controlling motors
-    const bool appliedDrive = (id == 15) ? false : requestedDrive;
+    const bool appliedDrive = requestedDrive;
 
     float speed, turn;
 
@@ -209,6 +208,9 @@ static void handleModuleFrame(uint8_t id, const CANMessage &m) {
 
     // Test navigation takeover and manual override
     // Check navigation safety using DriveInput
+    if (id == 15) {
+        DriveInput::setNavigationRequest(requestedDrive);
+    }
     DriveInput::setModule(id, turn, speed, appliedDrive);
     if (id == 15) {
         lastNavRxMs = millis();
@@ -218,7 +220,6 @@ static void handleModuleFrame(uint8_t id, const CANMessage &m) {
             DeviceLog::printf("[nav] C3 RESUMED\n");
         }
 
-        DriveInput::setNavigationRequest(requestedDrive);
 
         const DriveInput::NavStatus nav =
             DriveInput::navigationStatus();
@@ -238,7 +239,7 @@ static void handleModuleFrame(uint8_t id, const CANMessage &m) {
                 (unsigned int)nav.wouldDrive,
                 nav.previewTurn,
                 nav.previewSpeed,
-                (unsigned int)appliedDrive
+                (unsigned int)nav.wouldDrive
             );
         }
     }
