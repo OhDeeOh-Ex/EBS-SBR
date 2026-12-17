@@ -132,7 +132,8 @@ void setModulesAllowed(bool allowed) {
     portEXIT_CRITICAL(&lock);
 }
 
-// Check whether navigation would be allowed to drive
+
+// Preview navigation without activating motor control
 NavStatus navigationStatus() {
     const uint32_t now = millis();
 
@@ -143,11 +144,33 @@ NavStatus navigationStatus() {
     const bool manual = manualActive(now);
     const bool requested = navRequested && navFresh(now);
 
+    // Preserve priority of existing CAN modules
+    bool otherModuleActive = false;
+
+    for (uint8_t i = 0; i < 15; i++) {
+        const Input &m = modules[i];
+
+        if (m.drive && fresh(m, now, MODULE_TIMEOUT_MS)) {
+            otherModuleActive = true;
+            break;
+        }
+    }
+
+    const bool wouldDrive =
+        navArmed &&
+        requested &&
+        modulesAllowed &&
+        !manual &&
+        !otherModuleActive &&
+        fresh(modules[15], now, MODULE_TIMEOUT_MS);
+
     NavStatus status = {
         requested,
         manual,
         navArmed,
-        navArmed && requested && modulesAllowed && !manual
+        wouldDrive,
+        wouldDrive ? modules[15].turn : 0.0f,
+        wouldDrive ? modules[15].speed : 0.0f
     };
 
     portEXIT_CRITICAL(&lock);

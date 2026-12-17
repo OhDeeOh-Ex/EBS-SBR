@@ -209,6 +209,7 @@ static void handleModuleFrame(uint8_t id, const CANMessage &m) {
 
     // Test navigation takeover and manual override
     // Check navigation safety using DriveInput
+    DriveInput::setModule(id, turn, speed, appliedDrive);
     if (id == 15) {
         lastNavRxMs = millis();
 
@@ -228,19 +229,19 @@ static void handleModuleFrame(uint8_t id, const CANMessage &m) {
             lastNavLog = millis();
 
             DeviceLog::printf(
-                "[nav] C3 | Flags: 0x%02X | RawReq: %u | Requested: %u | Manual: %u | Armed: %u | WouldDrive: %u | Applied: %u\n",
+                "[nav] C3 | Flags: 0x%02X | RawReq: %u | Requested: %u | Manual: %u | Armed: %u | WouldDrive: %u | Turn: %+.2f | Speed: %+.2f | Applied: %u\n",
                 (unsigned int)flags,
                 (unsigned int)requestedDrive,
                 (unsigned int)nav.requested,
                 (unsigned int)nav.manual,
                 (unsigned int)nav.armed,
                 (unsigned int)nav.wouldDrive,
+                nav.previewTurn,
+                nav.previewSpeed,
                 (unsigned int)appliedDrive
             );
         }
     }
-
-    DriveInput::setModule(id, turn, speed, appliedDrive);
 
     // Self-right request
     static uint8_t lastFlags[16] = {};

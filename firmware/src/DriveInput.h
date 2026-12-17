@@ -49,6 +49,8 @@ struct NavStatus {
     bool manual;
     bool armed;
     bool wouldDrive;
+    float previewTurn;
+    float previewSpeed;
 };
 
 void setNavigationRequest(bool requested);
